@@ -5,6 +5,11 @@ the app version lives in `VERSION`, the build number is the git commit count.
 
 ## [Unreleased]
 
+## [1.7.30] — 2026-12-03
+
+### Changed
+- Remove the transfer progress banner from the Library. The menu-bar tray still shows transfer progress and controls, and the Library still prompts before starting an offload when confirmation is enabled.
+
 ## [1.7.29] — 2026-11-20
 
 ### Fixed

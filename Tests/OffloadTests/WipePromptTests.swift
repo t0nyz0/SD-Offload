@@ -114,6 +114,42 @@ final class WipePromptTests: XCTestCase {
     }
 
     @MainActor
+    func testLibraryDoesNotShowTransferProgressButKeepsCardConsent() async throws {
+        let engine = Engine(), app = AppState(engine: engine)
+        defer { engine.continuation.finish() }
+
+        func renderLibrary() throws -> Data {
+            let renderer = ImageRenderer(content: LibraryFrame { Color(nsColor: .windowBackgroundColor) }
+                .environment(app).frame(width: 960, height: 520))
+            let image = try XCTUnwrap(renderer.cgImage)
+            return try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(
+                using: .png, properties: [:]))
+        }
+
+        let idle = try renderLibrary()
+        engine.continuation.yield(.cardAwaitingConsent(card))
+        try await waitUntil { app.pendingConsent != nil }
+        XCTAssertNotEqual(try renderLibrary(), idle, "The Library must still show card consent")
+
+        let id = UUID()
+        engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
+        var progress = ProgressSnapshot()
+        progress.hop1BytesDone = 100
+        progress.hop1BytesTotal = 100
+        progress.hop2BytesDone = 30
+        progress.hop2BytesTotal = 100
+        progress.etaAllSafe = 12
+        engine.continuation.yield(.phase(.transferring))
+        engine.continuation.yield(.progress(progress))
+        try await waitUntil { app.session?.hop2Fraction == 0.3 && app.session?.phase == .transferring }
+        XCTAssertEqual(try renderLibrary(), idle, "Transfer progress belongs in the menu-bar tray")
+
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        try await waitUntil { app.menuBar == .attention }
+        XCTAssertEqual(try renderLibrary(), idle, "A blocked offload must not leave a stale Library banner")
+    }
+
+    @MainActor
     func testWipePromptsRenderOffscreenAtPopoverWidth() throws {
         let engine = Engine(), app = AppState(engine: engine)
         let vm = SessionViewModel(sessionID: UUID(), card: card, resumed: false)

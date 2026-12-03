@@ -10,23 +10,11 @@ struct LibraryWindow: View {
     @State private var viewerIndex: Int?
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let vm = app.session {           // live offload progress, right in this window
-                LibraryProgressBanner(vm: vm)
-                Divider()
-            } else if let card = app.pendingConsent {
-                // A card was inserted while the Library is open. The menu-bar popover
-                // can't reliably present over a key window, so the offload prompt has
-                // to live right here, where the user is already looking.
-                LibraryConsentBanner(card: card)
-                Divider()
-            }
-            Group {
-                if let model {
-                    content(model)
-                } else {
-                    Color(nsColor: .windowBackgroundColor)
-                }
+        LibraryFrame {
+            if let model {
+                content(model)
+            } else {
+                Color(nsColor: .windowBackgroundColor)
             }
         }
         .onAppear {
@@ -251,10 +239,23 @@ struct LibraryWindow: View {
     }
 }
 
-/// A slim live-offload strip pinned to the top of the Library while a session runs —
-/// a miniature of the popover's progress view, so you can watch progress in the same
-/// window you'll browse the results in. Driven by AppState.session; vanishes ~6s
-/// after the offload finishes (when AppState nils the session).
+/// The Library owns the consent prompt, not the live transfer UI.
+struct LibraryFrame<Content: View>: View {
+    @Environment(AppState.self) private var app
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let card = app.pendingConsent {
+                // Keep consent reachable if the popover can't present over this window.
+                LibraryConsentBanner(card: card)
+                Divider()
+            }
+            content()
+        }
+    }
+}
+
 /// "Card ready" banner shown at the top of the Library when a card is inserted but
 /// not yet consented — the same choices as the popover's ConsentView, inline so the
 /// prompt is reachable even when the popover can't present over this window.
@@ -280,85 +281,6 @@ private struct LibraryConsentBanner: View {
         }
         .padding(.horizontal, DS.Space.l).padding(.vertical, DS.Space.s)
         .background(DS.Palette.surfaceRaised.opacity(0.5))
-    }
-}
-
-private struct LibraryProgressBanner: View {
-    @Environment(AppState.self) private var app
-    var vm: SessionViewModel
-
-    var body: some View {
-        HStack(spacing: DS.Space.m) {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 20)).foregroundStyle(DS.safe)
-                .symbolEffect(.pulse, isActive: vm.phase == .transferring)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(vm.cardTitle).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    Text(statusWord).font(.system(size: 11)).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    if vm.phase != .wiping && vm.phase != .ejecting,
-                       let eta = vm.isChecking ? Fmt.eta(vm.verification?.eta) : vm.etaAllSafeText {
-                        Text(vm.isChecking ? "check in \(eta)" : "all safe in \(eta)").font(.system(size: 11))
-                            .foregroundStyle(.secondary).monospacedDigit()
-                    }
-                    Text("\(vm.headlinePercent)%").font(.system(size: 12, weight: .bold)).monospacedDigit()
-                }
-                if vm.phase == .wiping {
-                    if let progress = vm.erasureProgress {
-                        MiniBar(label: "ERASE", fraction: progress.fraction, tint: Theme.accent)
-                    }
-                    if let detail = vm.erasureDetail {
-                        Text(detail).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                } else if vm.phase != .ejecting {
-                    HStack(spacing: 10) {
-                        MiniBar(label: "CARD", fraction: vm.hop1Fraction, tint: Theme.accent)
-                        MiniBar(label: "NAS", fraction: vm.hop2Fraction, tint: Theme.safe)
-                        if let v = vm.verification { MiniBar(label: "CHECK", fraction: v.fraction, tint: Theme.safe) }
-                    }
-                    if let detail = vm.nasActivityDetail {
-                        Text(detail).font(.system(size: 11)).foregroundStyle(.orange)
-                    }
-                }
-            }
-            if vm.phase == .transferring || vm.phase == .pausedByUser {
-                Button { vm.phase == .pausedByUser ? app.resumeTapped() : app.pauseTapped() } label: {
-                    Image(systemName: vm.phase == .pausedByUser ? "play.fill" : "pause.fill")
-                }
-                .buttonStyle(.borderless)
-                .help(vm.phase == .pausedByUser ? "Resume" : "Pause")
-            }
-        }
-        .padding(.horizontal, DS.Space.l).padding(.vertical, DS.Space.s)
-        .background(DS.Palette.surfaceRaised.opacity(0.5))
-    }
-
-    private var statusWord: String {
-        switch vm.phase {
-        case .scanning: return "scanning card"
-        case .waitingForNAS: return "waiting for NAS"
-        case .pausedByUser: return "paused"
-        case .pausedCardGone: return "card removed"
-        case .wiping: return "Erasing card"
-        case .ejecting: return "Ejecting card"
-        case .done: return "done"
-        default:
-            return vm.transferStatus
-        }
-    }
-}
-
-private struct MiniBar: View {
-    let label: String
-    let fraction: Double
-    let tint: Color
-    var body: some View {
-        HStack(spacing: 5) {
-            Text(label).font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(.tertiary).frame(width: 32, alignment: .leading)
-            ProgressTrack(fraction: fraction, tint: tint)
-        }
     }
 }
 
