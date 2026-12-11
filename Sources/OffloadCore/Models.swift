@@ -231,8 +231,11 @@ public struct WipeReport: Codable, Sendable, Equatable {
     public var filesDeleted: Int
     public var blockers: [String]
     public var finishedAt: Date?
-    public init(ran: Bool, filesDeleted: Int = 0, blockers: [String] = [], finishedAt: Date? = nil) {
+    public var manuallyClearedAfterSourceLoss: Bool?
+    public init(ran: Bool, filesDeleted: Int = 0, blockers: [String] = [], finishedAt: Date? = nil,
+                manuallyClearedAfterSourceLoss: Bool? = nil) {
         self.ran = ran; self.filesDeleted = filesDeleted; self.blockers = blockers; self.finishedAt = finishedAt
+        self.manuallyClearedAfterSourceLoss = manuallyClearedAfterSourceLoss
     }
 }
 

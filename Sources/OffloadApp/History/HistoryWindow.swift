@@ -76,7 +76,7 @@ struct SessionDetailView: View {
                     stat("Duration", record.endedAt.map { Fmt.duration($0.timeIntervalSince(record.startedAt)) } ?? "—")
                     stat("Avg to NAS", Fmt.speed(record.stats.avgNASWriteBps))
                     stat("Avg card read", Fmt.speed(record.stats.avgSDReadBps))
-                    stat("Wiped", record.wipeReport?.ran == true ? "\(record.wipeReport?.filesDeleted ?? 0) files" : "no")
+                    stat("Wiped", wipedCount)
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -138,7 +138,7 @@ struct SessionDetailView: View {
 
                 if let report = record.wipeReport, !report.blockers.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Why the card wasn't wiped")
+                        Text(report.manuallyClearedAfterSourceLoss == true ? "Card clear details" : "Why the card wasn't wiped")
                             .font(.headline)
                         ForEach(report.blockers, id: \.self) { blocker in
                             Label(blocker, systemImage: "exclamationmark.circle")
@@ -163,11 +163,25 @@ struct SessionDetailView: View {
             return record.wipeReport?.ran == true
                 ? "Transfer completed — \(record.wipeReport?.filesDeleted ?? 0) files erased from card"
                 : "Completed — card kept (contents untouched)"
-        case .doneWipeBlocked: return "Card erasure blocked — review file results below"
+        case .doneWipeBlocked:
+            guard let report = record.wipeReport, report.manuallyClearedAfterSourceLoss == true else {
+                return "Card erasure blocked — review file results below"
+            }
+            guard report.finishedAt != nil else { return "Card clear completion was not recorded" }
+            if report.blockers.isEmpty {
+                return "Transfer incomplete · \(report.filesDeleted) verified files erased from card"
+            }
+            return "Erasure stopped · \(report.filesDeleted) files erased from card"
         case .cancelled: return "Transfer cancelled — review recorded file results"
         case .failed: return "Failed — card NOT wiped"
         default: return "In progress"
         }
+    }
+
+    private var wipedCount: String {
+        guard let report = record.wipeReport, report.ran else { return "no" }
+        if report.manuallyClearedAfterSourceLoss == true, report.finishedAt == nil { return "Unknown" }
+        return "\(report.filesDeleted) files"
     }
 
     private func stat(_ label: String, _ value: String) -> some View {

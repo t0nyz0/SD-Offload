@@ -66,6 +66,8 @@ final class CardProbeStateTests: XCTestCase {
         let current = try XCTUnwrap(state.begin(device: "disk4", identity: identity).probe)
         XCTAssertFalse(state.complete(device: "disk4", probe: old, ready: true))
         XCTAssertTrue(state.complete(device: "disk4", probe: current, ready: true))
+        XCTAssertFalse(state.isDelivered(device: "disk4", probeID: old.id))
+        XCTAssertTrue(state.isDelivered(device: "disk4", probeID: current.id))
     }
 
     func testMountIdentityChangeReportsRemovalBeforeNewInsertion() throws {

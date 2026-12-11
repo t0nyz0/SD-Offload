@@ -87,6 +87,8 @@ public enum EngineEvent: Sendable {
     case cardMounted(CardInfo)
     case cardAwaitingConsent(CardInfo)
     case cardGone
+    case clearCardOffer(ClearCardOffer?)
+    case cardClearedAfterFailedTransfer(SessionRecord, AttentionItem)
     case sessionStarted(sessionID: UUID, card: CardInfo, resumed: Bool)
     case planned(files: Int, bytes: Int64)
     case phase(EnginePhase)
@@ -126,9 +128,14 @@ public protocol EngineControlling: AnyObject {
     func eject()
     func retry()
     func retryWipe(sessionID: UUID)
+    func confirmClearCard(offerID: UUID)
     func refreshNASGlance()
     /// Force a re-check of every mounted volume, ignoring the per-insertion dedup.
     /// Recovery for a card whose insert was swallowed because its previous removal
     /// event never cleared the dedup markers (e.g. it sat busy in the Library).
     func rescan()
+}
+
+public extension EngineControlling {
+    func confirmClearCard(offerID: UUID) {}
 }

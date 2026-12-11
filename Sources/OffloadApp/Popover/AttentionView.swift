@@ -1,10 +1,19 @@
 import SwiftUI
+import OffloadEngine
 
 struct AttentionView: View {
     @Environment(AppState.self) private var app
     var vm: SessionViewModel
 
     var body: some View {
+        if let offer = app.clearCardConfirmation, vm.clearCardOffer == offer {
+            ClearCardConfirmationView(offer: offer)
+        } else {
+            attention
+        }
+    }
+
+    private var attention: some View {
         VStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 30))
@@ -40,21 +49,30 @@ struct AttentionView: View {
             }
 
             HStack(spacing: 8) {
-                Button {
-                    app.retryTapped()
-                } label: {
-                    Text(vm.retryButtonTitle).frame(maxWidth: .infinity)
+                if !vm.cardClearedAfterFailedTransfer {
+                    Button {
+                        app.retryTapped()
+                    } label: {
+                        Text(vm.retryButtonTitle).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help(vm.completed?.canRetryWipe == true
+                        ? "Check the saved NAS copies and retry erasure. Photos will not be copied again."
+                        : "Retry copying and verifying photos that did not finish transferring.")
                 }
-                .buttonStyle(.borderedProminent)
-                .help(vm.completed?.canRetryWipe == true
-                    ? "Check the saved NAS copies and retry erasure. Photos will not be copied again."
-                    : "Retry copying and verifying photos that did not finish transferring.")
 
                 Button("Show staged…") {
                     NSWorkspace.shared.open(URL(fileURLWithPath: app.settings.config.stagingRootPath))
                 }
             }
             .padding(.horizontal, 30)
+
+            if vm.phase == .doneWipeBlocked, let offer = vm.clearCardOffer {
+                Button("Clear Card Anyway…", role: .destructive) {
+                    app.requestClearCardTapped(offerID: offer.id)
+                }
+                .buttonStyle(.bordered)
+            }
 
             if vm.completed?.canRetryWipe == true {
                 Text("Checks your NAS copies, then retries erasure. No photos are copied again.")
@@ -63,5 +81,74 @@ struct AttentionView: View {
             }
         }
         .padding(.vertical, 14)
+    }
+}
+
+private struct ClearCardConfirmationView: View {
+    @Environment(AppState.self) private var app
+    let offer: ClearCardOffer
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("Permanently clear transfer files?")
+                .font(.system(size: 17, weight: .semibold))
+
+            VStack(spacing: 3) {
+                Text(verbatim: offer.card.volumeName)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(verbatim: "\(Fmt.bytes(offer.card.capacityBytes)) · \(offer.card.mountPath)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.center)
+
+            Text("SD Offload will check the saved copies again, then permanently erase only the verified files from this transfer on this card.")
+                .font(.system(size: 12))
+                .multilineTextAlignment(.center)
+
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Files missing during the transfer")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("No verified copy was recorded for these files.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(offer.missingPaths.indices, id: \.self) { index in
+                            Text(verbatim: offer.missingPaths[index])
+                                .font(.system(size: 11, design: .monospaced))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                }
+                .frame(height: 104)
+                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    app.cancelClearCardConfirmation(offerID: offer.id)
+                } label: {
+                    Text("Cancel").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+
+                Button(role: .destructive) {
+                    app.confirmClearCardTapped(offerID: offer.id)
+                } label: {
+                    Text("Erase Card").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .onExitCommand { app.cancelClearCardConfirmation(offerID: offer.id) }
+        .onDisappear { app.cancelClearCardConfirmation(offerID: offer.id) }
     }
 }

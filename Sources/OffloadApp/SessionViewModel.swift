@@ -30,6 +30,9 @@ final class SessionViewModel {
     }
     var headlinePercent: Int {
         if phase == .done { return 100 }
+        if phase == .verifyingDestination, isClearingAfterFailedTransfer {
+            return min(99, Int((verification?.fraction ?? 0) * 100))
+        }
         if phase == .wiping { return Int((erasureProgress?.fraction ?? 0) * 100) }
         if phase == .ejecting { return 100 }
         if isChecking, let verification { return min(99, Int(verification.fraction * 100)) }
@@ -65,6 +68,9 @@ final class SessionViewModel {
     var wipeCountdown: Int?
     var completed: SessionRecord?
     var failure: AttentionItem?
+    var clearCardOffer: ClearCardOffer?
+    var isClearingAfterFailedTransfer = false
+    var cardClearedAfterFailedTransfer = false
     var plannedFiles = 0
     var plannedBytes: Int64 = 0
 

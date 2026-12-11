@@ -69,7 +69,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.photography</string>
 	<key>NSRemovableVolumesUsageDescription</key>
-	<string>SD Offload reads your SD card to copy photos to your NAS, and erases it only after every file is verified.</string>
+	<string>SD Offload reads your SD card to copy photos to your NAS, and requires verified backups of every file it erases.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>SD Offload copies verified photos to your NAS share.</string>
 	<key>NSHumanReadableCopyright</key>

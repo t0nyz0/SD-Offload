@@ -28,7 +28,7 @@ public final class EngineController: EngineControlling, @unchecked Sendable {
     }
     public func pause() { Task { await coordinator.runner?.pause() } }
     public func resume() { Task { await coordinator.runner?.resume() } }
-    public func cancel() { Task { await coordinator.runner?.cancel() } }
+    public func cancel() { Task { await coordinator.cancel() } }
     public func confirmWipe() { Task { await coordinator.runner?.confirmWipe() } }
     public func cancelWipe() { Task { await coordinator.runner?.cancelWipe() } }
     public func requestWipeNow(sessionID: UUID) {
@@ -43,6 +43,9 @@ public final class EngineController: EngineControlling, @unchecked Sendable {
     public func eject() { Task { await coordinator.eject() } }
     public func retry() { Task { await coordinator.retry() } }
     public func retryWipe(sessionID: UUID) { Task { await coordinator.retryWipe(sessionID: sessionID) } }
+    public func confirmClearCard(offerID: UUID) {
+        Task { await coordinator.confirmClearCard(offerID: offerID) }
+    }
     public func refreshNASGlance() { Task { await coordinator.refreshNASGlance() } }
     public func rescan() { Task { await coordinator.rescan() } }
 }
@@ -63,6 +66,15 @@ actor Coordinator {
     // event) can't both pass the `runner == nil` guard while the first is
     // suspended at an await and launch two concurrent runners.
     private var startingSession = false
+    private struct ClearCardOrigin {
+        let sessionID: UUID
+        let volume: CandidateVolume
+    }
+    // Never reconstructed from history. An offer expires with its original
+    // insertion, a new transfer, rescan, or the first confirmation.
+    private var clearCardOrigin: ClearCardOrigin?
+    private var clearCardOffer: ClearCardOffer?
+    private var clearCardTask: Task<Void, Never>?
     private var pendingCandidates: [String: CandidateVolume] = [:]
     // Cards inserted while a session is running — offloaded in turn, FIFO, so you
     // can stack several readers and walk away.
@@ -149,6 +161,8 @@ actor Coordinator {
     /// session is unaffected — the runner-match and incomplete-session guards in
     /// handle() still win, so an in-progress offload can't be disturbed.
     func rescan() async {
+        clearCardTask?.cancel()
+        invalidateCardClear()
         handledThisInsertion = handledThisInsertion.filter { $0 == runner?.card.volumeUUID }
         watcher.rescan()
     }
@@ -157,6 +171,7 @@ actor Coordinator {
         switch event {
         case .volumeMounted(let volume):
             let config = await configProvider()
+            if clearCardTask != nil, clearCardOrigin?.volume.info.volumeUUID == volume.info.volumeUUID { return }
             // Recovery follows the same consent policy as a fresh insertion.
             if let runner, runner.card.volumeUUID == volume.info.volumeUUID {
                 guard awaitingReinsert.contains(volume.info.volumeUUID) else { return }
@@ -199,7 +214,12 @@ actor Coordinator {
                 await startSession(volume)
             }
 
-        case .volumeUnmounted(let uuid, _):
+        case .volumeUnmounted(let uuid, let device):
+            if let card = clearCardOrigin?.volume.info,
+               card.volumeUUID == uuid || card.bsdName == device {
+                clearCardTask?.cancel()
+                invalidateCardClear()
+            }
             handledThisInsertion.remove(uuid)   // real removal → next insert re-checks
             pendingCandidates.removeValue(forKey: uuid)
             queue.removeAll { $0.info.volumeUUID == uuid }   // a queued card pulled before its turn
@@ -283,6 +303,7 @@ actor Coordinator {
         // the time it clears on the launch paths, `runner` is already set (launch
         // is synchronous), so the guard keeps rejecting concurrent starts.
         startingSession = true
+        invalidateCardClear()
         maintenanceProtection.setBusy(true)
         defer {
             startingSession = false
@@ -401,6 +422,9 @@ actor Coordinator {
         }
         emit(.planned(files: record.stats.filesPlanned, bytes: record.stats.bytesPlanned))
         preparation.begin(.startingTransfer)
+        if volume.insertion != nil {
+            clearCardOrigin = ClearCardOrigin(sessionID: sessionID, volume: volume)
+        }
         launchRunner(sessionID: sessionID, card: volume.info, config: config, staging: staging)
     }
 
@@ -443,8 +467,26 @@ actor Coordinator {
     }
 
     private func runnerFinished(_ finished: SessionRunner) async {
+        if clearCardOrigin?.sessionID == finished.sessionID, queue.isEmpty,
+           let record = await journal.historySession(id: finished.sessionID),
+           let plan = ClearCardPlan(record: record),
+           let insertion = clearCardOrigin?.volume.insertion,
+           await BackgroundWork.run({ [watcher] in watcher.isOriginalInsertion(insertion) }),
+           let origin = clearCardOrigin, origin.sessionID == finished.sessionID,
+           runner === finished, queue.isEmpty {
+            let offer = ClearCardOffer(id: UUID(), sessionID: record.id, card: origin.volume.info,
+                                       missingPaths: plan.missingPaths)
+            clearCardOffer = offer
+            emit(.clearCardOffer(offer))
+        } else {
+            invalidateCardClear()
+        }
         if runner === finished { runner = nil }
         Task { [weak self] in await self?.emitGlance() }
+        await startQueuedCardIfPossible()
+    }
+
+    private func startQueuedCardIfPossible() async {
         // Auto-start the next queued card that is STILL physically present. A card
         // pulled while waiting in the queue is dropped, not started against a ghost
         // mount; we fall through to the next queued card if any.
@@ -575,7 +617,13 @@ actor Coordinator {
         }
     }
 
+    func cancel() async {
+        if let clearCardTask { clearCardTask.cancel() }
+        else { await runner?.cancel() }
+    }
+
     func eject() async {
+        guard clearCardTask == nil else { return }
         if let runner {
             await runner.ejectCard()
         } else if let lastVolume {
@@ -584,7 +632,7 @@ actor Coordinator {
     }
 
     func retry() async {
-        guard runner == nil, let lastVolume else { return }
+        guard runner == nil, !startingSession, clearCardTask == nil, let lastVolume else { return }
         // Fresh session over the same card: files already on the NAS settle as
         // hash-proven skippedDuplicate, so a retry only pays a card re-read.
         await startSession(lastVolume)
@@ -593,6 +641,7 @@ actor Coordinator {
     func retryWipe(sessionID: UUID) async {
         guard runner == nil, !startingSession, !libraryMigrationBlocksIngest() else { return }
         startingSession = true
+        invalidateCardClear()
         maintenanceProtection.setBusy(true)
         cleanupTask?.cancel()
         defer {
@@ -635,4 +684,126 @@ actor Coordinator {
         launchRunner(sessionID: record.id, card: volume.info, config: config,
                      staging: StagingStore(rootPath: config.stagingRootPath), wipeOnly: true)
     }
+
+    // MARK: - Manual clear after a missing source
+
+    private func invalidateCardClear() {
+        clearCardOrigin = nil
+        if clearCardOffer != nil {
+            clearCardOffer = nil
+            emit(.clearCardOffer(nil))
+        }
+    }
+
+    func confirmClearCard(offerID: UUID) async {
+        guard runner == nil, !startingSession, let offer = clearCardOffer, offer.id == offerID,
+              let origin = clearCardOrigin, origin.sessionID == offer.sessionID,
+              let insertion = origin.volume.insertion else { return }
+        // Reserve the transfer slot and consume this offer before any suspension.
+        // Keep its origin while running so an unmount can also cancel the task.
+        startingSession = true
+        clearCardOffer = nil
+        emit(.clearCardOffer(nil))
+        maintenanceProtection.setBusy(true)
+        cleanupTask?.cancel()
+        let task = Task { await performCardClear(offer, insertion: insertion) }
+        clearCardTask = task
+        await task.value
+        clearCardTask = nil
+        invalidateCardClear()
+        startingSession = false
+        await startQueuedCardIfPossible()
+    }
+
+    private func performCardClear(_ offer: ClearCardOffer, insertion: CardInsertion) async {
+        let card = offer.card
+        let tracker = VerificationTracker()
+        let emit = self.emit
+        emit(.phase(.verifyingDestination))
+        let verificationUpdates = Task {
+            while !Task.isCancelled {
+                var progress = ProgressSnapshot()
+                progress.verification = tracker.snapshot()
+                emit(.progress(progress))
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+        }
+        defer { verificationUpdates.cancel() }
+
+        do {
+            guard !libraryMigrationBlocksIngest(),
+                  let record = await journal.historySession(id: offer.sessionID),
+                  let plan = ClearCardPlan(record: record), plan.missingPaths == offer.missingPaths,
+                  record.cardVolumeUUID == card.volumeUUID, let token = record.cardSessionToken else {
+                throw OffloadError(.internalError("The failed transfer is no longer eligible."))
+            }
+            let config = await configProvider()
+            let watcher = self.watcher
+            let (source, destinations) = try await ChunkedIO.blocking {
+                let source = try ClearCardSource(cardRoot: card.mountPath, token: token,
+                    isCurrent: { watcher.isOriginalInsertion(insertion) })
+                let destinations = try ClearCardDestinations(record: record, config: config, card: card,
+                                                             sourceDevice: source.device)
+                return (source, destinations)
+            }
+            tracker.reset(files: plan.survivors, label: "Checking card files")
+            let deletions = try await source.prepare(plan: plan, tracker: tracker)
+            let backups = try await destinations.verify(files: plan.survivors, tracker: tracker)
+            verificationUpdates.cancel()
+            let currentConfig = await configProvider()
+            guard !libraryMigrationBlocksIngest(), config.nasRootPath == currentConfig.nasRootPath,
+                  config.secondaryDestPath == currentConfig.secondaryDestPath,
+                  config.stagingRootPath == currentConfig.stagingRootPath,
+                  config.nasExpectedMntFromName == currentConfig.nasExpectedMntFromName,
+                  config.testAllowLocalNAS == currentConfig.testAllowLocalNAS else {
+                throw OffloadError(.internalError("The backup settings changed during verification."))
+            }
+            try await ChunkedIO.blocking { try backups.validate() }
+            try Task.checkCancellation()
+            try await journal.beginCardClear(record)
+
+            emit(.erasureProgress(ErasureProgress(filesCleared: 0, filesTotal: deletions.count)))
+            emit(.phase(.wiping))
+            let result: Wiper.Result
+            do {
+                result = try await source.execute(plan: plan, deletions: deletions, journal: journal,
+                                                  sessionID: record.id, validateBackup: { fileID in
+                    try backups.validate(fileID: fileID)
+                }, onProgress: { cleared, total in
+                    emit(.erasureProgress(ErasureProgress(filesCleared: cleared, filesTotal: total)))
+                })
+            } catch {
+                result = Wiper.Result(filesDeleted: 0, stoppedEarly: error.localizedDescription)
+            }
+            await finishCardClear(record: record, result: result, expected: deletions.count)
+        } catch {
+            let detail = error is CancellationError ? "The check was canceled before any files were cleared." : error.localizedDescription
+            emit(.attention(AttentionItem(severity: .warning, title: "Card was left untouched", detail: detail)))
+            emit(.phase(.doneWipeBlocked))
+        }
+    }
+
+    private func finishCardClear(record: SessionRecord, result: Wiper.Result, expected: Int) async {
+        let stopped = result.stoppedEarly ?? (result.filesDeleted == expected ? nil : "Some approved files remain on the card.")
+        let report = WipeReport(ran: true, filesDeleted: result.filesDeleted,
+                                blockers: stopped.map { [$0] } ?? [], finishedAt: Date(),
+                                manuallyClearedAfterSourceLoss: true)
+        await journal.setWipeReport(report, in: record.id)
+        var updated = await journal.session(id: record.id) ?? record
+        updated.wipeReport = report
+        var historyNote = ""
+        do { try await journal.complete(record.id) }
+        catch { historyNote = " The clear result could not be saved to History." }
+        if let stopped {
+            emit(.attention(AttentionItem(severity: .warning, title: "Card clear stopped",
+                detail: "\(result.filesDeleted) of \(expected) files cleared. \(stopped)\(historyNote)",
+                cardWiped: result.filesDeleted > 0)))
+        } else {
+            emit(.cardClearedAfterFailedTransfer(updated, AttentionItem(severity: .info, title: "Card cleared",
+                detail: "\(result.filesDeleted) verified files cleared. The missing files are still recorded as failed.\(historyNote)",
+                cardWiped: true)))
+        }
+        emit(.phase(.doneWipeBlocked))
+    }
+
 }

@@ -13,6 +13,7 @@ final class AppState {
     private(set) var nasGlance = NASGlance()
     private(set) var pendingConsent: CardInfo?
     private(set) var cardDetection: CardDetectionState?
+    private(set) var clearCardConfirmation: ClearCardOffer?
     /// Set when the user clicks a recent session in the popover: the History window
     /// selects and scrolls to it, then clears this.
     var pendingHistorySelection: UUID?
@@ -26,8 +27,9 @@ final class AppState {
     var popoverVisible = false {
         didSet {
             if popoverVisible && !oldValue { refreshNASGlance(); refreshRecent() }
-            if !popoverVisible, oldValue, let session {
-                engine.resumeWipeCountdown(sessionID: session.sessionID)
+            if !popoverVisible, oldValue {
+                clearCardConfirmation = nil
+                if let session { engine.resumeWipeCountdown(sessionID: session.sessionID) }
             }
             updateNASMonitoring()
         }
@@ -99,6 +101,7 @@ final class AppState {
             guard settings.config.defaultCardAction != .ignore else { break }
             if let phase = session?.phase,
                ![.idle, .done, .doneWipeBlocked, .failed, .cancelled].contains(phase) { break }
+            clearCardConfirmation = nil
             cardDetection = CardDetectionState(card: card)
             recomputeMenuBar()
             if settings.config.autoOpenTrayOnInsert { router?.showPopover() }
@@ -121,6 +124,7 @@ final class AppState {
 
         case .cardAwaitingConsent(let card):
             if cardDetection?.card.bsdName == card.bsdName { cardDetection = nil }
+            clearCardConfirmation = nil
             pendingConsent = card
             cardMountPath = card.mountPath
             if settings.config.notifyCardDetected {
@@ -131,11 +135,14 @@ final class AppState {
             if settings.config.autoOpenTrayOnInsert { router?.showPopover() }
 
         case .cardGone:
+            clearCardConfirmation = nil
+            session?.clearCardOffer = nil
             pendingConsent = nil
             cardMountPath = nil
             recomputeMenuBar()
 
         case .sessionStarted(let id, let card, let resumed):
+            clearCardConfirmation = nil
             cardDetection = nil
             pendingConsent = nil
             cardMountPath = card.mountPath
@@ -152,12 +159,22 @@ final class AppState {
             session?.plannedBytes = bytes
 
         case .phase(let phase):
+            if phase != .doneWipeBlocked && phase != .failed {
+                clearCardConfirmation = nil
+                session?.clearCardOffer = nil
+            }
             if phase == .idle {
                 // An empty or interrupted scan has no session to display.
                 session = nil
                 tickTask?.cancel()
                 recomputeMenuBar()
                 return
+            }
+            if phase == .verifyingDestination, let session, session.phase == .doneWipeBlocked {
+                session.isClearingAfterFailedTransfer = true
+                session.verification = nil
+                session.scratch.verification = nil
+                startTick()
             }
             session?.phase = phase
             // Closing can beat the engine's acknowledgement of Wipe Now. Never
@@ -167,6 +184,7 @@ final class AppState {
             }
             recomputeMenuBar()
             if phase == .done || phase == .doneWipeBlocked || phase == .cancelled || phase == .failed {
+                session?.isClearingAfterFailedTransfer = false
                 session?.applyScratchTick()
                 tickTask?.cancel()
                 if phase == .doneWipeBlocked || phase == .failed {
@@ -226,6 +244,26 @@ final class AppState {
         case .sessionFailed(let record, let item):
             session?.completed = record
             session?.failure = item
+
+        case .clearCardOffer(let offer):
+            guard let session else { break }
+            if let offer {
+                guard offer.sessionID == session.sessionID, !offer.missingPaths.isEmpty,
+                      offer.card.volumeUUID == session.card.volumeUUID,
+                      offer.card.bsdName == session.card.bsdName,
+                      offer.card.mountPath == session.card.mountPath else { break }
+            }
+            if session.clearCardOffer != offer { clearCardConfirmation = nil }
+            session.clearCardOffer = offer
+
+        case .cardClearedAfterFailedTransfer(let record, let item):
+            guard let session, session.sessionID == record.id else { break }
+            clearCardConfirmation = nil
+            session.clearCardOffer = nil
+            session.cardClearedAfterFailedTransfer = true
+            session.completed = record
+            session.failure = item
+            refreshRecent()
 
         case .nasGlance(let glance):
             nasGlance = glance
@@ -377,6 +415,26 @@ final class AppState {
             engine.retry()
         }
     }
+    func requestClearCardTapped(offerID: UUID) {
+        guard popoverVisible, let session, session.phase == .doneWipeBlocked,
+              let offer = session.clearCardOffer, offer.id == offerID,
+              cardDetection == nil, pendingConsent == nil else { return }
+        clearCardConfirmation = offer
+    }
+
+    func cancelClearCardConfirmation(offerID: UUID) {
+        if clearCardConfirmation?.id == offerID { clearCardConfirmation = nil }
+    }
+
+    func confirmClearCardTapped(offerID: UUID) {
+        guard popoverVisible, let session, session.phase == .doneWipeBlocked,
+              let offer = clearCardConfirmation, offer.id == offerID,
+              session.clearCardOffer == offer, cardDetection == nil, pendingConsent == nil else { return }
+        clearCardConfirmation = nil
+        session.clearCardOffer = nil
+        engine.confirmClearCard(offerID: offerID)
+    }
+
     func confirmWipeTapped() { engine.confirmWipe() }
     func cancelWipeTapped() { engine.cancelWipe() }
     func requestWipeNowTapped(sessionID: UUID) { engine.requestWipeNow(sessionID: sessionID) }

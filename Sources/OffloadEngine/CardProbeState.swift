@@ -17,7 +17,7 @@ struct CardProbeState {
         var pending: Probe?
         var pendingSince: TimeInterval = 0
         var superseded: Set<UUID> = []
-        var delivered = false
+        var delivered: UUID?
     }
     private var entries: [String: Entry] = [:]
     var devices: [String] { Array(entries.keys) }
@@ -27,11 +27,11 @@ struct CardProbeState {
         let detected = entries[device]?.identity != identity
         var removed: String?
         if let old = entries[device], old.identity != identity {
-            if old.delivered { removed = old.identity.uuid }
+            if old.delivered != nil { removed = old.identity.uuid }
             entries.removeValue(forKey: device)
         }
         var entry = entries[device] ?? Entry(identity: identity)
-        guard !entry.delivered else { return (nil, removed, false) }
+        guard entry.delivered == nil else { return (nil, removed, false) }
         if let pending = entry.pending {
             // A device call can outlive sleep or a permission prompt. Permit one
             // replacement probe, never an unbounded stream of blocked tasks.
@@ -46,6 +46,8 @@ struct CardProbeState {
     }
 
     func isCurrent(device: String, probe: Probe) -> Bool { entries[device]?.pending == probe }
+
+    func isDelivered(device: String, probeID: UUID) -> Bool { entries[device]?.delivered == probeID }
 
     /// Workspace unmounts are authoritative even when a quick removal/reinsert
     /// was entirely between the kernel polls and DA path-flap grace interval.
@@ -62,13 +64,13 @@ struct CardProbeState {
         }
         guard entry.pending == probe else { return false }
         entry.pending = nil
-        entry.delivered = ready
+        entry.delivered = ready ? probe.id : nil
         entries[device] = entry
         return ready
     }
 
     mutating func remove(device: String) -> String? {
-        guard let old = entries.removeValue(forKey: device), old.delivered else { return nil }
+        guard let old = entries.removeValue(forKey: device), old.delivered != nil else { return nil }
         return old.identity.uuid
     }
 

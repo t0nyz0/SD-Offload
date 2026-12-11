@@ -8,7 +8,7 @@
 
 <p align="center">
   A macOS menu-bar app that automatically moves photos from an SD card to your NAS —
-  <br>fast, cryptographically verified, and erasing the card <em>only</em> when every byte is provably safe.
+  <br>fast and cryptographically verified, with automatic erasure only after every file verifies.
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 
 <p align="center">
   <img src="docs/screenshots/menubar.png" width="380" alt="SD Offload menu-bar popover mid-transfer">
-  <br><sub><em>Mid-offload: card fully read, uploading to the NAS and verifying — live throughput, dual ETAs, and a card that won't be wiped until every file checks out.</em></sub>
+  <br><sub><em>Mid-offload: live throughput and dual ETAs while the app saves and verifies the files on the NAS.</em></sub>
 </p>
 
 ---
@@ -37,11 +37,11 @@ it and hope.
 
 **SD Offload verifies the transfer.** It copies, verifies each file end-to-end with SHA-256, and wipes the
 card only after it has *read the bytes back off the NAS* and confirmed they match what it read off
-the card. If a single file can't be verified, the card is left completely untouched.
+the card. If a single file can't be verified, automatic erasure is blocked.
 
 ## How it works
 
-Two pipelined hops with a verify at each, and a strict all-or-nothing wipe gate at the end:
+Two pipelined hops with verification at each, followed by the automatic wipe gate:
 
 ```mermaid
 flowchart LR
@@ -75,7 +75,7 @@ flowchart LR
 
 **Interrupted transfers retain journal state.** Crash, yanked card, or the NAS dropping off
 mid-transfer — a crash-safe JSON journal resumes exactly where it left off. A hash mismatch re-copies
-that file once, then fails it; a failed file means the wipe never runs. A per-card session token
+that file once, then fails it. A failed file blocks automatic erasure. A per-card session token
 means a *different* card that happens to reuse a synthesized volume UUID is never mistaken for the
 one being offloaded.
 
@@ -98,7 +98,7 @@ one being offloaded.
 | Optional second verified copy | Require every photo to verify on both the NAS and a second destination before the card can be erased |
 | End-to-end integrity | NAS copy hashed (uncached) against the original card-read hash before anything is deleted |
 | Smart dedup | A photo already on the NAS (proven by hash) is skipped, not re-uploaded; same-name-different-content gets a ` (2)` suffix — nothing is ever silently overwritten |
-| All-or-nothing wipe | Strict gate + cancellable countdown, confirmed **Wipe Now** shortcut, empty-DCIM prune, auto-eject; one unverifiable file blocks the whole wipe |
+| All-or-nothing automatic wipe | Strict gate + cancellable countdown, confirmed **Wipe Now** shortcut, empty-DCIM prune, auto-eject; one unverifiable file blocks automatic erasure |
 | Crash / yank / outage resilience | Journaled per-file state resumes interrupted work; an unavailable NAS is retried and the transfer continues when the expected share returns |
 
 **Library & viewer**
@@ -242,6 +242,17 @@ time. Incomplete transfers offer **Retry transfer** instead. The failure and its
 action stay visible until you act. See the [wipe-retry QA report](docs/qa-2026-10-06/WIPE-RETRY.md).
 Removing and reinserting the card during a wipe retry also retains that exact manifest;
 it rechecks the card identity and never starts a new transfer or includes new photos.
+
+**Clear Card Anyway** is available for a failed transfer on the original card insertion
+when the only failures were files already missing when SD Offload tried to open them.
+The confirmation names the card and lists those files. Before clearing the remaining
+transfer files, SD Offload rereads the card, the NAS copies, and any required second
+copies. Unexpected card contents or a changed card or backup block erasure. The app
+retains the missing-file failures in History. The action leaves the local staging and
+backup copies, empty card folders, the card session marker, and standard macOS
+file-event metadata in place. An interrupted
+clear appears in History. Keep any `.offload-recovery-` items on the card for recovery.
+
 Version 1.7.21 adds six regressions found or strengthened during the follow-up audit.
 All 188 default tests pass; the optional live-provider test also passed for Claude and
 Codex using the app icon. See the [follow-up QA report](docs/qa-2026-10-06/FOLLOW-UP-AUDIT.md)

@@ -11,6 +11,12 @@ public enum RawCardEvent: Sendable {
     case volumeUnmounted(volumeUUID: String, bsdName: String)
 }
 
+struct CardInsertion: Sendable {
+    let mount: CardMountSnapshot
+    let mediaID: UInt64
+    let probeID: UUID
+}
+
 public struct CandidateVolume: Sendable {
     public let info: CardInfo
     public let isRemovable: Bool
@@ -18,15 +24,23 @@ public struct CandidateVolume: Sendable {
     public let isInternal: Bool
     public let isNetwork: Bool
     public let isDiskImage: Bool
+    let insertion: CardInsertion?
 
     public init(info: CardInfo, isRemovable: Bool, isEjectable: Bool,
                 isInternal: Bool, isNetwork: Bool, isDiskImage: Bool = false) {
+        self.init(info: info, isRemovable: isRemovable, isEjectable: isEjectable,
+                  isInternal: isInternal, isNetwork: isNetwork, isDiskImage: isDiskImage, insertion: nil)
+    }
+
+    init(info: CardInfo, isRemovable: Bool, isEjectable: Bool,
+         isInternal: Bool, isNetwork: Bool, isDiskImage: Bool, insertion: CardInsertion?) {
         self.info = info
         self.isRemovable = isRemovable
         self.isEjectable = isEjectable
         self.isInternal = isInternal
         self.isNetwork = isNetwork
         self.isDiskImage = isDiskImage
+        self.insertion = insertion
     }
 }
 
@@ -88,6 +102,28 @@ public final class CardWatcher: @unchecked Sendable {
 
     static func isMounted(_ card: CardInfo) -> Bool {
         mountedVolumes()[card.bsdName]?.path == card.mountPath
+    }
+
+    /// Disk Arbitration may reuse a BSD name or deliver unmount events late.
+    /// Check the live kernel mount and IOMedia as well as the delivered insertion.
+    func isOriginalInsertion(_ insertion: CardInsertion) -> Bool {
+        daQueue.sync {
+            let device = insertion.mount.device
+            guard probes.isDelivered(device: device, probeID: insertion.probeID),
+                  Self.mountedVolumes()[device] == insertion.mount,
+                  let session = daSession,
+                  let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, device) else { return false }
+            return Self.mediaRegistryID(disk) == insertion.mediaID
+        }
+    }
+
+    private static func mediaRegistryID(_ disk: DADisk) -> UInt64? {
+        let media = DADiskCopyIOMedia(disk)
+        guard media != 0 else { return nil }
+        defer { IOObjectRelease(media) }
+        var id: UInt64 = 0
+        guard IORegistryEntryGetRegistryEntryID(media, &id) == KERN_SUCCESS, id != 0 else { return nil }
+        return id
     }
 
     public func start() {
@@ -295,12 +331,7 @@ public final class CardWatcher: @unchecked Sendable {
         absentPolls.removeValue(forKey: bsdName)
         // A reader can reuse BSD name, UUID and filesystem ID after a card swap.
         // IOMedia's registry generation still distinguishes a new physical media object.
-        var mediaID: UInt64 = 0
-        let media = DADiskCopyIOMedia(disk)
-        if media != 0 {
-            _ = IORegistryEntryGetRegistryEntryID(media, &mediaID)
-            IOObjectRelease(media)
-        }
+        let mediaID = Self.mediaRegistryID(disk) ?? 0
         let identity = mountedVolume.probeIdentity(uuid: uuid, mediaID: mediaID)
         let observation = probes.begin(device: bsdName, identity: identity)
         if let removed = observation.removed {
@@ -332,9 +363,10 @@ public final class CardWatcher: @unchecked Sendable {
                                 capacityBytes: mountedVolume.capacityBytes > 0 ? mountedVolume.capacityBytes : mediaSize,
                                 freeBytes: mountedVolume.freeBytes,
                                 hasMediaRoot: hasMediaRoot)
+            let insertion = mediaID == 0 ? nil : CardInsertion(mount: mountedVolume, mediaID: mediaID, probeID: probe.id)
             let candidate = CandidateVolume(info: info, isRemovable: removable,
                                             isEjectable: ejectable, isInternal: internalDevice,
-                                            isNetwork: network, isDiskImage: isDiskImage)
+                                            isNetwork: network, isDiskImage: isDiskImage, insertion: insertion)
             self?.daQueue.async { [weak self] in
                 guard let self else { return }
                 let stillMounted = Self.mountedVolumes()[bsdName] == mountedVolume

@@ -71,6 +71,29 @@ public actor Journal {
         try JSONIO.saveDurable(session, to: fileURL(session.id))
     }
 
+    /// A manual clear is never resumed automatically. Keep the failed transfer
+    /// terminal and save its manifest before enabling any card writes.
+    public func beginCardClear(_ record: SessionRecord) throws {
+        guard record.state == .doneWipeBlocked, record.wipeReport?.ran == false,
+              active[record.id] == nil, historySession(id: record.id) == record else {
+            throw OffloadError(.internalError("The saved failed transfer changed."))
+        }
+        var checkpoint = record
+        checkpoint.wipeReport = WipeReport(ran: true, blockers: [
+            "Manual card clear did not record completion. Check the card contents and keep any .offload-recovery- items."
+        ], manuallyClearedAfterSourceLoss: true)
+        let activeURL = fileURL(record.id)
+        try JSONIO.saveDurable(checkpoint, to: activeURL)
+        do {
+            try JSONIO.saveDurable(checkpoint, to: historyDir.appendingPathComponent("session-\(record.id.uuidString).json"))
+        } catch {
+            try? FileManager.default.removeItem(at: activeURL)
+            throw error
+        }
+        active[record.id] = checkpoint
+        indexFiles(record.id)
+    }
+
     public func session(id: UUID) -> SessionRecord? { active[id] }
 
     public func historySession(id: UUID) -> SessionRecord? {

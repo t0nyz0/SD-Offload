@@ -13,6 +13,7 @@ struct ActiveSessionView: View {
     private var cardProgress: Double {
         if vm.phase == .wiping { return vm.erasureProgress?.fraction ?? 0 }
         if vm.phase == .ejecting { return 1 }
+        if vm.isClearingAfterFailedTransfer { return vm.verification?.fraction ?? 0 }
         if vm.isChecking { return vm.verification?.fraction ?? 0 }
         return min(0.99, vm.overallFraction)
     }
@@ -56,6 +57,20 @@ struct ActiveSessionView: View {
                     }
                     .padding(.horizontal, 16)
                 }
+            } else if vm.isClearingAfterFailedTransfer {
+                VStack(spacing: 6) {
+                    if let verification = vm.verification, verification.filesTotal > 0 {
+                        ProgressView(value: verification.fraction)
+                        Text("\(verification.filesDone) / \(verification.filesTotal) files checked")
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("Cancel Check") { app.cancelTapped() }
+                        .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 16)
             } else {
                 transferDetails
             }
@@ -172,7 +187,7 @@ struct ActiveSessionView: View {
                 .help("Cancel — nothing is deleted")
                 .accessibilityLabel("Cancel offload — nothing is deleted")
             }
-            if vm.phase == .verifyingDestination {
+            if vm.phase == .verifyingDestination, !vm.isClearingAfterFailedTransfer {
                 Button { app.cancelTapped() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
                     .help("Stop checking — keep the card unchanged")
@@ -190,6 +205,7 @@ struct ActiveSessionView: View {
         case .pausedCardGone: "card removed"
         case .wiping: "Erasing card"
         case .ejecting: "Ejecting card"
+        case .verifyingDestination where vm.isClearingAfterFailedTransfer: vm.verification?.label ?? "Checking card files"
         default:
             // Name the phase the user is actually in. The card read (hop1)
             // finishes well before the NAS upload (hop2); once it's done the

@@ -25,7 +25,7 @@ protocol WindowRouting: AnyObject {
 /// to pop the tray open on its own. The label mirrors `AppState.menuBar` (the same
 /// `MenuBarState` the old SwiftUI label used) via a re-arming Observation tracker.
 @MainActor
-final class WindowCoordinator: NSObject, WindowRouting, NSWindowDelegate {
+final class WindowCoordinator: NSObject, WindowRouting, NSWindowDelegate, NSPopoverDelegate {
     private let app: AppState
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
@@ -54,9 +54,18 @@ final class WindowCoordinator: NSObject, WindowRouting, NSWindowDelegate {
         let host = NSHostingController(rootView: PopoverRootView().environment(app))
         host.sizingOptions = .preferredContentSize          // popover sizes to the SwiftUI content
         popover.contentViewController = host
+        popover.delegate = self
         popover.behavior = .transient                        // click-away / Esc closes it
 
         armLabel()
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        app.popoverVisible = true
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        app.popoverVisible = false
     }
 
     @objc private func toggle() {

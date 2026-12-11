@@ -10,6 +10,13 @@ struct Wiper {
         renameatx_np(fromFD, from, toFD, to, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
     }
 
+    struct PinnedCard: Sendable {
+        let root: Int32
+        let device: Int32
+        let validate: @Sendable () throws -> Void
+        let validateBackup: @Sendable (UUID) throws -> Void
+    }
+
     struct Result: Sendable {
         var filesDeleted = 0
         var stoppedEarly: String?   // first unexpected error — deletion stops there
@@ -22,12 +29,13 @@ struct Wiper {
                         sessionID: UUID,
                         fileIDs: [UUID: WipeGate.PlannedDeletion],
                         exclusiveRename: @escaping ExclusiveRename = liveExclusiveRename,
+                        pinnedCard: PinnedCard? = nil,
                         onProgress: (@Sendable (Int, Int) async -> Void)? = nil) async -> Result {
         var result = Result()
         for (index, deletion) in deletions.enumerated() {
             do {
                 try Task.checkCancellation()
-                try await removeApproved(deletion, exclusiveRename: exclusiveRename)
+                try await removeApproved(deletion, exclusiveRename: exclusiveRename, pinnedCard: pinnedCard)
                 await journal.transition(file: deletion.fileID, to: .wiped, in: sessionID)
                 result.filesDeleted += 1
                 await onProgress?(index + 1, deletions.count)
@@ -43,22 +51,36 @@ struct Wiper {
     /// directory-derived inode, so compare the claimed name to the pinned open
     /// descriptor AFTER the rename, rather than to a stale pre-rename inode.
     private static func removeApproved(_ deletion: WipeGate.PlannedDeletion,
-                                       exclusiveRename: @escaping ExclusiveRename) async throws {
-        let (parent, name) = try openParent(root: deletion.cardRoot, relative: deletion.relativePath)
+                                       exclusiveRename: @escaping ExclusiveRename,
+                                       pinnedCard: PinnedCard?) async throws {
+        let (parent, name) = try openParent(root: deletion.cardRoot, relative: deletion.relativePath,
+                                            pinnedRoot: pinnedCard?.root, device: pinnedCard?.device)
         defer { close(parent) }
         let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else {
-            if errno == ENOENT { return }
+            if errno == ENOENT && pinnedCard == nil { return }
             throw OffloadError.posix(errno, stage: "open approved source")
         }
         defer { close(fd) }
         var original = stat()
-        guard fstat(fd, &original) == 0, matches(original, deletion.expected) else {
+        guard fstat(fd, &original) == 0, matches(original, deletion.expected),
+              pinnedCard == nil || original.st_nlink == 1 else {
             throw OffloadError(.sourceChangedDuringCopy)
         }
         let recovery = recoveryName(fileID: deletion.fileID, name: name)
+        if let pinnedCard {
+            try pinnedCard.validate()
+            var named = stat()
+            guard fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                  matches(named, deletion.expected), named.st_nlink == 1 else {
+                throw OffloadError(.sourceChangedDuringCopy)
+            }
+        }
         guard let claim = try ErasureClaim.acquire(parent: parent, name: name, recovery: recovery,
-                                                  exclusiveRename: exclusiveRename) else { return }
+                                                   exclusiveRename: exclusiveRename) else {
+            if pinnedCard != nil { throw OffloadError(.sourceChangedDuringCopy) }
+            return
+        }
         defer { claim.closeDirectory(); claim.removeEmptyContainer(parent: parent) }
         do {
             var before = stat()
@@ -72,8 +94,13 @@ struct Wiper {
                 }
             }
             try Task.checkCancellation()
+            if let pinnedCard {
+                try await ChunkedIO.blocking { try pinnedCard.validateBackup(deletion.fileID) }
+                try pinnedCard.validate()
+            }
             var after = stat()
             guard fstat(fd, &after) == 0, matchesMetadata(after, deletion.expected),
+                  pinnedCard == nil || after.st_nlink == 1,
                   after.st_dev == before.st_dev, after.st_ino == before.st_ino,
                   after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
                   after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec,
@@ -196,18 +223,27 @@ struct Wiper {
         claim.removeEmptyContainer(parent: parent)
     }
 
-    private static func openParent(root: String, relative: String) throws -> (Int32, String) {
+    static func openParent(root: String, relative: String, pinnedRoot: Int32? = nil,
+                           device: Int32? = nil) throws -> (Int32, String) {
         let parts = relative.split(separator: "/").map(String.init)
         guard let name = parts.last, !parts.contains(".."), !relative.hasPrefix("/") else {
             throw CocoaError(.fileReadInvalidFileName)
         }
-        var parent = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        var parent = pinnedRoot.map { dup($0) } ?? open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard parent >= 0 else { throw OffloadError.posix(errno, stage: "open card for erasure") }
         for component in parts.dropLast() {
             let next = openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             if next < 0 {
                 let code = errno; close(parent)
                 throw OffloadError.posix(code, stage: "open erasure parent")
+            }
+            if let device {
+                var st = stat()
+                guard fstat(next, &st) == 0, st.st_dev == device else {
+                    close(next)
+                    close(parent)
+                    throw OffloadError(.sourceChangedDuringCopy)
+                }
             }
             close(parent); parent = next
         }

@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 @testable import OffloadApp
 import OffloadCore
-import OffloadEngine
+@testable import OffloadEngine
 
 final class WipePromptTests: XCTestCase {
     private var root: URL!
@@ -31,6 +31,7 @@ final class WipePromptTests: XCTestCase {
         let continuation: AsyncStream<EngineEvent>.Continuation
         var resumed: [UUID] = []
         var requested: [UUID] = []
+        var confirmedClears: [UUID] = []
         init() {
             let stream = AsyncStream<EngineEvent>.makeStream()
             events = stream.stream; continuation = stream.continuation
@@ -49,6 +50,7 @@ final class WipePromptTests: XCTestCase {
         func eject() {}
         func retry() {}
         func retryWipe(sessionID: UUID) {}
+        func confirmClearCard(offerID: UUID) { confirmedClears.append(offerID) }
         func refreshNASGlance() {}
         func rescan() {}
     }
@@ -114,6 +116,90 @@ final class WipePromptTests: XCTestCase {
     }
 
     @MainActor
+    func testClearCardNeedsAnExplicitCurrentConfirmation() async throws {
+        let engine = Engine(), app = AppState(engine: engine), id = UUID()
+        defer { engine.continuation.finish() }
+        let offer = ClearCardOffer(id: UUID(), sessionID: id, card: card,
+                                  missingPaths: ["DCIM/IMG_001.JPG", "DCIM/IMG_002.JPG"])
+
+        engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        engine.continuation.yield(.clearCardOffer(offer))
+        try await waitUntil { app.session?.clearCardOffer == offer }
+        app.popoverVisible = true
+
+        app.confirmClearCardTapped(offerID: offer.id)
+        XCTAssertTrue(engine.confirmedClears.isEmpty)
+
+        app.requestClearCardTapped(offerID: offer.id)
+        XCTAssertEqual(app.clearCardConfirmation, offer)
+        app.cancelClearCardConfirmation(offerID: offer.id)
+        app.confirmClearCardTapped(offerID: offer.id)
+        XCTAssertTrue(engine.confirmedClears.isEmpty)
+
+        app.requestClearCardTapped(offerID: offer.id)
+        app.confirmClearCardTapped(offerID: UUID())
+        XCTAssertTrue(engine.confirmedClears.isEmpty)
+        app.confirmClearCardTapped(offerID: offer.id)
+        app.confirmClearCardTapped(offerID: offer.id)
+        XCTAssertEqual(engine.confirmedClears, [offer.id])
+        XCTAssertNil(app.clearCardConfirmation)
+    }
+
+    @MainActor
+    func testClosingPopoverAndCardRemovalDiscardClearCardConfirmation() async throws {
+        let engine = Engine(), app = AppState(engine: engine), id = UUID()
+        defer { engine.continuation.finish() }
+        let offer = ClearCardOffer(id: UUID(), sessionID: id, card: card,
+                                  missingPaths: ["DCIM/IMG_001.JPG"])
+        engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        engine.continuation.yield(.clearCardOffer(offer))
+        try await waitUntil { app.session?.clearCardOffer == offer }
+
+        app.popoverVisible = true
+        app.requestClearCardTapped(offerID: offer.id)
+        app.popoverVisible = false
+        app.popoverVisible = true
+        XCTAssertNil(app.clearCardConfirmation)
+        app.confirmClearCardTapped(offerID: offer.id)
+        XCTAssertTrue(engine.confirmedClears.isEmpty)
+
+        app.requestClearCardTapped(offerID: offer.id)
+        XCTAssertEqual(app.clearCardConfirmation, offer)
+        engine.continuation.yield(.cardGone)
+        try await waitUntil { app.session?.clearCardOffer == nil }
+        XCTAssertNil(app.clearCardConfirmation)
+        app.confirmClearCardTapped(offerID: offer.id)
+        XCTAssertTrue(engine.confirmedClears.isEmpty)
+    }
+
+    @MainActor
+    func testNewSessionDiscardsClearCardConfirmationAndIgnoresOldOffer() async throws {
+        let engine = Engine(), app = AppState(engine: engine), id = UUID()
+        defer { engine.continuation.finish() }
+        let offer = ClearCardOffer(id: UUID(), sessionID: id, card: card,
+                                  missingPaths: ["DCIM/IMG_001.JPG"])
+        engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        engine.continuation.yield(.clearCardOffer(offer))
+        try await waitUntil { app.session?.clearCardOffer == offer }
+        app.popoverVisible = true
+        app.requestClearCardTapped(offerID: offer.id)
+        XCTAssertEqual(app.clearCardConfirmation, offer)
+
+        let newID = UUID()
+        engine.continuation.yield(.sessionStarted(sessionID: newID, card: card, resumed: false))
+        engine.continuation.yield(.clearCardOffer(offer))
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        try await waitUntil { app.session?.sessionID == newID && app.session?.phase == .doneWipeBlocked }
+        XCTAssertNil(app.session?.clearCardOffer)
+        XCTAssertNil(app.clearCardConfirmation)
+        app.confirmClearCardTapped(offerID: offer.id)
+        XCTAssertTrue(engine.confirmedClears.isEmpty)
+    }
+
+    @MainActor
     func testLibraryDoesNotShowTransferProgressButKeepsCardConsent() async throws {
         let engine = Engine(), app = AppState(engine: engine)
         defer { engine.continuation.finish() }
@@ -171,6 +257,71 @@ final class WipePromptTests: XCTestCase {
             }
         }
         engine.continuation.finish()
+    }
+
+    @MainActor
+    func testManualClearRechecksBackupsAndRetainsFailedTransferOutcome() async throws {
+        let engine = Engine(), app = AppState(engine: engine), id = UUID()
+        defer { engine.continuation.finish() }
+        engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        try await waitUntil { app.session?.phase == .doneWipeBlocked }
+        let vm = try XCTUnwrap(app.session)
+        vm.percentInt = 99
+
+        engine.continuation.yield(.phase(.verifyingDestination))
+        try await waitUntil { vm.isClearingAfterFailedTransfer }
+        XCTAssertEqual(vm.headlinePercent, 0)
+
+        var progress = ProgressSnapshot()
+        progress.verification = VerificationProgress(label: "Checking saved copies",
+            bytesDone: 50, bytesTotal: 100, filesDone: 1, filesTotal: 2,
+            currentFile: "IMG_002.RAW", activeFiles: 1, bytesPerSecond: 5, secondsWithoutProgress: 0)
+        engine.continuation.yield(.progress(progress))
+        try await waitUntil { vm.headlinePercent == 50 }
+
+        var record = SessionRecord(id: id, cardVolumeUUID: card.volumeUUID, cardVolumeName: card.volumeName,
+                                   cardCapacityBytes: card.capacityBytes, state: .doneWipeBlocked)
+        record.wipeReport = WipeReport(ran: true, filesDeleted: 1, blockers: [])
+        engine.continuation.yield(.cardClearedAfterFailedTransfer(record,
+            AttentionItem(severity: .info, title: "Card cleared", detail: "One file cleared.", cardWiped: true)))
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        try await waitUntil { vm.phase == .doneWipeBlocked }
+        XCTAssertFalse(vm.isClearingAfterFailedTransfer)
+        XCTAssertTrue(vm.cardClearedAfterFailedTransfer)
+        XCTAssertEqual(vm.completed, record)
+        XCTAssertEqual(vm.failure?.title, "Card cleared")
+    }
+
+    @MainActor
+    func testClearCardConfirmationRendersAtPopoverWidth() async throws {
+        let engine = Engine(), app = AppState(engine: engine), id = UUID()
+        defer { engine.continuation.finish() }
+        let paths = (1...20).map { "DCIM/Mountain trip/Original photo \($0) [unedited].RAW" }
+        let offer = ClearCardOffer(id: UUID(), sessionID: id, card: card, missingPaths: paths)
+        engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
+        engine.continuation.yield(.phase(.doneWipeBlocked))
+        engine.continuation.yield(.clearCardOffer(offer))
+        try await waitUntil { app.session?.clearCardOffer == offer }
+        let vm = try XCTUnwrap(app.session)
+        app.popoverVisible = true
+        app.requestClearCardTapped(offerID: offer.id)
+
+        for scheme in [ColorScheme.light, .dark] {
+            let renderer = ImageRenderer(content: AttentionView(vm: vm).environment(app)
+                .environment(\.colorScheme, scheme)
+                .frame(width: 360).background(scheme == .dark ? Color(white: 0.13) : .white))
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.cgImage)
+            XCTAssertEqual(image.width, 720)
+            XCTAssertLessThan(image.height, 760)
+            if let output = ProcessInfo.processInfo.environment["OFFLOAD_UI_SNAPSHOT_DIR"] {
+                let directory = URL(fileURLWithPath: output, isDirectory: true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+                try png.write(to: directory.appendingPathComponent("clear-card-\(scheme).png"))
+            }
+        }
     }
 
     @MainActor
