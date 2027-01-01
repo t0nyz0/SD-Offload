@@ -13,11 +13,10 @@ struct ImageViewer: View {
     @Binding var index: Int?
     var model: LibraryModel
     var importActive = false
-    var onDevelopModeChanged: (Bool) -> Void = { _ in }
+    var adjustments: InspectorAdjustments
     @State private var meta: PhotoMeta?
     @State private var histogramPreview: HistogramPreview?
-    @State private var developingEntry: LibraryEntry?
-    @State private var developedRevision = UUID()
+    @State private var rawVariantID: String?
     // Persisted + on by default, so the inspector stays open across photos and
     // launches until you close it.
     @AppStorage("offload.viewer.showInfo") private var showInfo = true
@@ -55,12 +54,25 @@ struct ImageViewer: View {
     }
     private var canDelete: Bool { model.source == .nas }
 
+    private func visibleEntry(_ item: DisplayItem) -> LibraryEntry {
+        if let raw = item.rawCompanion, raw.id == rawVariantID { return raw }
+        return item.primary
+    }
+
     private func canDevelop(_ entry: LibraryEntry) -> Bool {
         (model.source == .nas || model.source == .favorites) && DevelopSource.supports(entry.url)
     }
 
     var body: some View {
         if let i = index, let item = current {
+            let entry = visibleEntry(item)
+            let editable = canDevelop(entry) ? entry : nil
+            let draftFrame = editable != nil && adjustments.entry == editable
+                ? adjustments.displayedFrame(rotation: manualRotation) : nil
+            let renderInput = editable.map {
+                InspectorAdjustments.RenderInput(entry: $0, recipe: adjustments.draft, rotation: manualRotation,
+                                                 importActive: importActive)
+            }
             ZStack(alignment: .top) {
                 Color.black.ignoresSafeArea()
                     .onTapGesture { index = nil }
@@ -75,14 +87,13 @@ struct ImageViewer: View {
                             if isVideo {
                                 videoPreview(item)
                             } else {
-                                ZoomableImage(url: item.primary.url, mtime: item.primary.modified,
-                                              quarterTurns: manualRotation, canDevelop: canDevelop(item.primary),
-                                              developedRevision: developedRevision) { image in
-                                    guard current?.primary == item.primary,
+                                ZoomableImage(url: entry.url, mtime: entry.modified,
+                                              quarterTurns: manualRotation, adjusted: draftFrame?.display) { image in
+                                    guard let current, visibleEntry(current) == entry,
                                           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-                                    histogramPreview = HistogramPreview(url: item.primary.url, mtime: item.primary.modified, image: cg)
+                                    histogramPreview = HistogramPreview(url: entry.url, mtime: entry.modified, image: cg)
                                 }
-                                .id(item.id)
+                                .id(entry.id)
                             }
                             HStack {
                                 navButton("chevron.left", enabled: i > 0) { step(-1) }
@@ -94,7 +105,11 @@ struct ImageViewer: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                         if showInfo {
-                            InfoPanel(item: item, meta: meta, histogramImage: histogramImage(for: item.primary), model: model)
+                            InfoPanel(item: item, entry: entry, meta: meta, histogramImage: histogramImage(for: entry),
+                                      adjustedHistogram: draftFrame?.histogram, model: model,
+                                      adjustments: editable == nil ? nil : adjustments) { entry in
+                                rawVariantID = entry.id
+                            }
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
@@ -107,27 +122,31 @@ struct ImageViewer: View {
             .focusEffectDisabled()
             .focused($viewerFocused)
             .onAppear { viewerFocused = true }
-            .background { if developingEntry == nil { shortcuts } }
-            .allowsHitTesting(developingEntry == nil)
-            .accessibilityHidden(developingEntry != nil)
-            .overlay {
-                if let developingEntry {
-                    DevelopWorkspace(entry: developingEntry, importActive: importActive, openJPEG: item.photo.map { companion in
-                        { self.developingEntry = companion }
-                    }) { saved in
-                        self.developingEntry = nil
-                        if saved {
-                            histogramPreview = nil
-                            developedRevision = UUID()
-                        }
-                        viewerFocused = true
-                    }
-                    .id(developingEntry.id)
+            .background(shortcuts)
+            .onKeyPress(.leftArrow) {
+                guard viewerFocused else { return .ignored }
+                step(-1)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                guard viewerFocused else { return .ignored }
+                step(1)
+                return .handled
+            }
+            .task(id: editable) {
+                await adjustments.select(editable)
+                if let editable {
+                    adjustments.schedule(InspectorAdjustments.RenderInput(entry: editable, recipe: adjustments.draft,
+                                                                          rotation: manualRotation, importActive: importActive))
                 }
             }
+            .onChange(of: renderInput) { _, value in adjustments.schedule(value) }
             .transition(.opacity)
-            .task(id: item.id) {
+            .onChange(of: item.id) { _, _ in
                 manualRotation = 0
+                rawVariantID = nil
+            }
+            .task(id: entry) {
                 videoPlayer.pause()
                 videoPlayer.replaceCurrentItem(with: nil)
                 videoError = nil
@@ -150,14 +169,13 @@ struct ImageViewer: View {
                     videoLoading = false
                 } else {
                     videoLoading = false
-                    let loaded = await PhotoMetaCache.shared.meta(url: item.primary.url, mtime: item.primary.modified)
+                    let loaded = await PhotoMetaCache.shared.meta(url: entry.url, mtime: entry.modified)
                     guard !Task.isCancelled else { return }
                     meta = loaded
                 }
             }
-            .onChange(of: developingEntry != nil) { _, active in onDevelopModeChanged(active) }
             .onDisappear {
-                onDevelopModeChanged(false)
+                adjustments.suspend()
                 videoPlayer.pause()
                 videoPlayer.replaceCurrentItem(with: nil)
             }
@@ -231,22 +249,6 @@ struct ImageViewer: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer()
-                if canDevelop(item.primary) {
-                    if let raw = item.rawCompanion {
-                        Menu {
-                            Button("Develop JPEG") { developingEntry = item.primary }
-                            Button("Develop RAW") { developingEntry = raw }
-                        } label: {
-                            Label("Develop", systemImage: "slider.horizontal.3")
-                        }
-                        .labelStyle(.titleAndIcon)
-                    } else {
-                        Button { developingEntry = item.primary } label: {
-                            Label("Develop", systemImage: "slider.horizontal.3")
-                        }
-                        .labelStyle(.titleAndIcon)
-                    }
-                }
                 Button {
                     if !LibraryClipboard.copy([item]) { NSSound.beep() }
                 } label: {
@@ -271,10 +273,10 @@ struct ImageViewer: View {
                 .labelStyle(.iconOnly)
                 .disabled(isVideo)
                 Button { withAnimation(.snappy(duration: 0.2)) { showInfo.toggle() } } label: {
-                    Label("Info", systemImage: "info.circle")
+                    Label("Photo Inspector", systemImage: "sidebar.right")
                 }
                 .tint(showInfo ? Color.accentColor : nil)
-                .modifier(ViewerControlHint(text: "Photo info — show or hide tags, camera details, and metadata (i)", activeHint: $hoveredControlHint))
+                .modifier(ViewerControlHint(text: "Photo inspector — show or hide adjustments, histogram, and photo info (i)", activeHint: $hoveredControlHint))
                 if let raw = item.rawCompanion?.url {
                     Button { LibraryWorkspace.open(raw) } label: { Label("Open RAW", systemImage: "camera.aperture") }
                         .modifier(ViewerControlHint(text: "Open RAW — open the original camera file in its default app", activeHint: $hoveredControlHint))
@@ -308,10 +310,22 @@ struct ImageViewer: View {
 
     // Favorites are the primary action; ratings and culling flags stay separate.
     private func cullBar(item: DisplayItem) -> some View {
+        ViewThatFits(in: .horizontal) {
+            cullActions(item: item, compact: false)
+                .fixedSize(horizontal: true, vertical: false)
+            cullActions(item: item, compact: true)
+        }
+        .padding(.horizontal, DS.Space.l)
+        .padding(.vertical, DS.Space.s)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.1)))
+    }
+
+    private func cullActions(item: DisplayItem, compact: Bool) -> some View {
         let stars = model.rating(for: item)
         let flag = model.flag(for: item)
         let favorite = model.isFavorite(item.primary.id)
-        return HStack(spacing: DS.Space.m) {
+        return HStack(spacing: compact ? DS.Space.s : DS.Space.m) {
             // Keep an exit beside the always-visible photo controls even when
             // macOS window tabs/titlebar obscure the viewer's content header.
             Button { index = nil } label: {
@@ -333,7 +347,7 @@ struct ImageViewer: View {
             .help(favorite ? "Remove from Favorites (F)" : "Add to Favorites (F)")
             .accessibilityValue(favorite ? "On" : "Off")
             Divider().frame(height: 18).overlay(.white.opacity(0.2))
-            Text("Rating").foregroundStyle(.white.opacity(0.65))
+            if !compact { Text("Rating").foregroundStyle(.white.opacity(0.65)) }
             HStack(spacing: 3) {
                 ForEach(1...5, id: \.self) { n in
                     Button { rate(n == stars ? 0 : n, for: item) } label: {
@@ -369,10 +383,7 @@ struct ImageViewer: View {
                 .accessibilityLabel("Delete photo — review files to remove for recovery")
             }
         }
-        .padding(.horizontal, DS.Space.l)
-        .padding(.vertical, DS.Space.s)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.1)))
+        .labelStyle(CullLabelStyle(compact: compact))
     }
 
     private func rate(_ n: Int, for item: DisplayItem) {
@@ -406,8 +417,6 @@ struct ImageViewer: View {
 
     private var shortcuts: some View {
         Group {
-            Button("") { step(-1) }.keyboardShortcut(.leftArrow, modifiers: [])
-            Button("") { step(1) }.keyboardShortcut(.rightArrow, modifiers: [])
             Button("") { index = nil }.keyboardShortcut(.cancelAction)
             Button("") {
                 if isVideo {
@@ -445,6 +454,18 @@ struct ImageViewer: View {
 
     private func rotateView(_ delta: Int) {
         manualRotation = ((manualRotation + delta) % 4 + 4) % 4
+    }
+}
+
+private struct CullLabelStyle: LabelStyle {
+    let compact: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        if compact {
+            configuration.icon
+        } else {
+            Label(configuration).labelStyle(.titleAndIcon)
+        }
     }
 }
 
@@ -498,16 +519,15 @@ private struct ZoomableImage: View {
     let url: URL
     let mtime: Date
     let quarterTurns: Int
-    let canDevelop: Bool
-    let developedRevision: UUID
+    let adjusted: NSImage?
     let onDecoded: (NSImage) -> Void
     @State private var image: NSImage?
     @State private var failed = false
 
     var body: some View {
         ZStack {
-            if let image {
-                ZoomPanSurface(image: image, preserveMagnification: canDevelop && quarterTurns == 0)
+            if let displayed = adjusted ?? image {
+                ZoomPanSurface(image: displayed, preserveMagnification: true)
             } else if failed {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 28))
@@ -519,42 +539,25 @@ private struct ZoomableImage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: LoadID(url: url, mtime: mtime, rotation: quarterTurns, developedRevision: developedRevision)) { await load() }
+        .task(id: LoadID(url: url, mtime: mtime, rotation: quarterTurns)) { await load() }
     }
 
     private struct LoadID: Hashable {
         let url: URL
         let mtime: Date
         let rotation: Int
-        let developedRevision: UUID
     }
 
     private static let decodeLimiter = ThumbLimiter(limit: 1)
 
     private func load() async {
-        if canDevelop, await DevelopStore.shared.mayHaveRecipe(for: url) {
-            do {
-                if let adjusted = try await adjustedPreview() {
-                    guard !Task.isCancelled else { return }
-                    image = adjusted
-                    failed = false
-                    onDecoded(adjusted)
-                    return
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                // The source remains available to browse. Develop displays the
-                // detailed local recipe error and keeps the stored bytes intact.
-            }
-        }
         guard !Task.isCancelled else { return }
         if let cached = FullImageCache.shared.get(url: url, mtime: mtime, rotation: quarterTurns) {
             image = cached; failed = false
             onDecoded(cached)
             return
         }
-        image = nil; failed = false
+        failed = false
         let u = url
         let rotation = quarterTurns
         let base = FullImageCache.shared.get(url: url, mtime: mtime)
@@ -592,20 +595,7 @@ private struct ZoomableImage: View {
         }
     }
 
-    private func adjustedPreview() async throws -> NSImage? {
-        let location = url
-        let source = try await BackgroundWork.run {
-            Result { try DevelopSource.read(location) }
-        }.get()
-        guard let recipe = try await DevelopStore.shared.load(source.asset)?.current?.recipe,
-              recipe != DevelopRecipe() else { return nil }
-        let adjusted = try await DevelopRenderer.preview.render(source.image, recipe: recipe)
-        guard let display = OrientedImageDecoder.rotated(adjusted, quarterTurns: quarterTurns) else {
-            throw DevelopError.renderFailed
-        }
-        try Task.checkCancellation()
-        return NSImage(cgImage: display, size: NSSize(width: display.width, height: display.height))
-    }
+
 }
 
 /// Bridges the loaded photo into `ZoomScrollView`. We drop to AppKit because
@@ -796,11 +786,16 @@ private final class PannableImageView: NSImageView {
 
 /// The right-side inspector: everything we know about the photo — format + size,
 /// capture date, camera + lens, exposure, dimensions, GPS, and content tags.
-private struct InfoPanel: View {
+struct InfoPanel: View {
     let item: DisplayItem
+    let entry: LibraryEntry
     let meta: PhotoMeta?
     let histogramImage: CGImage?
+    let adjustedHistogram: RGBHistogram?
     let model: LibraryModel
+    let adjustments: InspectorAdjustments?
+    let onVariant: (LibraryEntry) -> Void
+    @State private var metadataExpanded = false
     @State private var detections: [Detection] = []
     @State private var reloadToken = 0
     @State private var ai: PhotoIdentifier.Identification?
@@ -824,7 +819,7 @@ private struct InfoPanel: View {
         }
         let parts = item.all.sorted { rank($0) < rank($1) }
         if parts.count <= 1 {
-            let e = parts.first ?? item.primary
+            let e = parts.first ?? entry
             return "\(kindLabel(e)) · \(Fmt.bytes(e.size))"
         }
         return parts.map { "\(kindLabel($0)) \(Fmt.bytes($0.size))" }.joined(separator: " · ")
@@ -837,86 +832,107 @@ private struct InfoPanel: View {
     private var folderText: String? {
         guard let root = model.rootURL?.path else { return nil }
         let base = root.hasSuffix("/") ? String(root.dropLast()) : root
-        let dir = (item.primary.id as NSString).deletingLastPathComponent
+        let dir = (entry.id as NSString).deletingLastPathComponent
         if dir == base { return nil }                                   // in the root itself
         if dir.hasPrefix(base + "/") { return String(dir.dropFirst(base.count + 1)) }
         return (dir as NSString).lastPathComponent
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DS.Space.m) {
-                Text("Info")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
-                PhotoTagsSection(entry: item.primary, model: model).id(item.id)
-                aiSection
-                row("File", fileLine)
-                if let d = meta?.dateText { row("Taken", d) }
-                if let c = meta?.cameraName { row("Camera", c) }
-                if let l = meta?.lens { row("Lens", l) }
-                if let e = meta?.exif, e.hasAny { row("Exposure", e.caption) }
-                if let f = meta?.focalLen35Text { row("35 mm equiv", f) }
-                if let ev = meta?.exposureBiasText { row("Exposure comp", ev) }
-                if let mode = meta?.exposureProgramText { row("Shooting mode", mode) }
-                if let em = meta?.exposureModeText { row("Exposure mode", em) }
-                if let mt = meta?.meteringText { row("Metering", mt) }
-                if let wb = meta?.whiteBalanceText { row("White balance", wb) }
-                if let sc = meta?.sceneTypeText { row("Scene", sc) }
-                if let fl = meta?.flashText { row("Flash", fl) }
-                if let s = sizeLine { row("Dimensions", s) }
-                if let cp = meta?.colorProfileText { row("Color", cp) }
-                if let sw = meta?.software { row("Software", sw) }
-                if let sn = meta?.serialText { row("Serial", sn) }
-                if let g = meta?.gpsText {
-                    VStack(alignment: .leading, spacing: 3) {
-                        label("Location")
-                        Text(g).font(.system(size: 12)).monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.9)).textSelection(.enabled)
-                        if let alt = meta?.altitudeText {
-                            Text("Altitude \(alt)")
-                                .font(.system(size: 11)).monospacedDigit()
-                                .foregroundStyle(.white.opacity(0.55))
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.Space.m) {
+                    if case .media(.video) = entry.kind {
+                        EmptyView()
+                    } else {
+                        HistogramView(image: histogramImage, prepared: adjustedHistogram)
+                        Divider()
+                    }
+                    if let adjustments {
+                        DevelopInspector(adjustments: adjustments, entry: entry,
+                                         variants: item.isRawJpegPair ? [item.primary, item.raw].compactMap { $0 } : [],
+                                         onVariant: onVariant)
+                        Divider()
+                        DisclosureGroup("Photo Info", isExpanded: $metadataExpanded) {
+                            metadata.padding(.top, 8)
                         }
-                        if let heading = meta?.headingText {
-                            Text("Facing \(heading)")
-                                .font(.system(size: 11)).monospacedDigit()
-                                .foregroundStyle(.white.opacity(0.55))
-                        }
-                        if let url = meta?.mapsURL {
-                            Button { NSWorkspace.shared.open(url) } label: {
-                                Label("Open in Maps", systemImage: "map").font(.system(size: 11))
-                            }
-                            .buttonStyle(.link)
-                        }
+                        .font(.system(size: 13, weight: .semibold))
+                    } else {
+                        Text("Photo Info").font(.system(size: 13, weight: .semibold))
+                        metadata
                     }
                 }
-                if let folder = folderText { row("Folder", folder) }
-                if !detections.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        label("People & Pets")
-                        ForEach(detections) { det in
-                            FaceRow(detection: det, path: item.primary.id, mtime: item.primary.modified,
-                                    model: model, onChanged: { reloadToken += 1 })
-                        }
-                    }
-                }
-                Spacer(minLength: DS.Space.s)
-                if case .media(.video) = item.primary.kind {
-                    EmptyView()
-                } else {
-                    HistogramView(image: histogramImage)
-                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(DS.Space.l)
-            .frame(width: 260, alignment: .leading)
+            if let adjustments {
+                Divider()
+                DevelopInspectorFooter(adjustments: adjustments, entry: entry)
+            }
         }
-        .frame(width: 260)
+        .frame(width: DevelopInspector.width)
         .frame(maxHeight: .infinity)
         .background(.ultraThinMaterial)
         .foregroundStyle(.white)
-        .task(id: "\(item.id)#\(reloadToken)") {
-            detections = await model.detections(for: item.primary.id)
+        .task(id: "\(entry.id)#\(reloadToken)") {
+            detections = await model.detections(for: entry.id)
+        }
+    }
+
+    private var metadata: some View {
+        VStack(alignment: .leading, spacing: DS.Space.m) {
+            PhotoTagsSection(entry: entry, model: model).id(entry.id)
+            aiSection
+            row("File", fileLine)
+            if let d = meta?.dateText { row("Taken", d) }
+            if let c = meta?.cameraName { row("Camera", c) }
+            if let l = meta?.lens { row("Lens", l) }
+            if let e = meta?.exif, e.hasAny { row("Exposure", e.caption) }
+            if let f = meta?.focalLen35Text { row("35 mm equiv", f) }
+            if let ev = meta?.exposureBiasText { row("Exposure comp", ev) }
+            if let mode = meta?.exposureProgramText { row("Shooting mode", mode) }
+            if let em = meta?.exposureModeText { row("Exposure mode", em) }
+            if let mt = meta?.meteringText { row("Metering", mt) }
+            if let wb = meta?.whiteBalanceText { row("White balance", wb) }
+            if let sc = meta?.sceneTypeText { row("Scene", sc) }
+            if let fl = meta?.flashText { row("Flash", fl) }
+            if let s = sizeLine { row("Dimensions", s) }
+            if let cp = meta?.colorProfileText { row("Color", cp) }
+            if let sw = meta?.software { row("Software", sw) }
+            if let sn = meta?.serialText { row("Serial", sn) }
+            if let g = meta?.gpsText {
+                VStack(alignment: .leading, spacing: 3) {
+                    label("Location")
+                    Text(g).font(.system(size: 12)).monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.9)).textSelection(.enabled)
+                    if let alt = meta?.altitudeText {
+                        Text("Altitude \(alt)")
+                            .font(.system(size: 11)).monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                    if let heading = meta?.headingText {
+                        Text("Facing \(heading)")
+                            .font(.system(size: 11)).monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                    if let url = meta?.mapsURL {
+                        Button { NSWorkspace.shared.open(url) } label: {
+                            Label("Open in Maps", systemImage: "map").font(.system(size: 11))
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+            }
+            if let folder = folderText { row("Folder", folder) }
+            if !detections.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    label("People & Pets")
+                    ForEach(detections) { det in
+                        FaceRow(detection: det, path: entry.id, mtime: entry.modified,
+                                model: model, onChanged: { reloadToken += 1 })
+                    }
+                }
+            }
         }
     }
 

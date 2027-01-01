@@ -8,7 +8,7 @@ struct LibraryWindow: View {
     @Environment(AppState.self) private var app
     @State private var model: LibraryModel?
     @State private var viewerPhotoKey: String?
-    @State private var developModeActive = false
+    @State private var adjustments = InspectorAdjustments()
 
     var body: some View {
         LibraryFrame {
@@ -119,7 +119,6 @@ struct LibraryWindow: View {
                     }
                 }
             }
-            .disabled(developModeActive)
             .navigationSplitViewColumnWidth(min: 180, ideal: 200)
             .safeAreaInset(edge: .bottom) {
                 // A card inserted while this window is open isn't always picked up
@@ -146,7 +145,6 @@ struct LibraryWindow: View {
         } detail: {
             VStack(spacing: 0) {
                 LibraryHeader(model: model)
-                    .disabled(developModeActive)
                 if model.deleting {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -192,9 +190,7 @@ struct LibraryWindow: View {
                 if viewerPhotoKey != nil {
                     ImageViewer(items: viewerPhotos(model), index: viewerIndex(in: model), model: model,
                                 importActive: app.session.map { [.scanning, .transferring, .verifyingDestination, .wiping]
-                                    .contains($0.phase) } ?? false) {
-                        developModeActive = $0
-                    }
+                                    .contains($0.phase) } ?? false, adjustments: adjustments)
                 }
             }
         }
@@ -209,7 +205,6 @@ struct LibraryWindow: View {
                             .labelStyle(.titleAndIcon)
                     }
                     .help("Back to Library (Esc)")
-                    .disabled(developModeActive)
                 }
             }
         }

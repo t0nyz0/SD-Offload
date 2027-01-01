@@ -63,13 +63,15 @@ enum HistogramComputer {
 
 struct HistogramView: View {
     let image: CGImage?
+    var prepared: RGBHistogram?
     @State private var histogram: RGBHistogram?
     @State private var renderedID: ObjectIdentifier?
 
     var body: some View {
-        HistogramChart(histogram: renderedID == imageID ? histogram : nil, loading: renderedID != imageID || image == nil)
+        HistogramChart(histogram: prepared ?? (renderedID == imageID ? histogram : nil),
+                       loading: prepared == nil && (renderedID != imageID || image == nil))
             .task(id: imageID) {
-                guard let image else { return }
+                guard prepared == nil, let image else { return }
                 let result = await BackgroundWork.run { HistogramComputer.compute(image: image) }
                 guard !Task.isCancelled else { return }
                 histogram = result
@@ -110,22 +112,26 @@ struct HistogramChart: View {
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }
-            if let h = histogram {
-                HStack {
-                    endpoint("Shadows", symbol: "arrow.left.to.line", percent: h.percentage(h.shadowChannels), tint: .cyan)
-                    Spacer(minLength: 6)
-                    endpoint("Highlights", symbol: "arrow.right.to.line", percent: h.percentage(h.highlightChannels), tint: .orange)
-                }
-                .help("Percentage of sampled preview pixels with at least one channel at 0 or 255.")
+            HStack(spacing: 6) {
+                endpoint("Shadows", symbol: "arrow.left.to.line",
+                         percent: histogram.map { $0.percentage($0.shadowChannels) }, tint: .cyan)
+                Spacer(minLength: 0)
+                endpoint("Highlights", symbol: "arrow.right.to.line",
+                         percent: histogram.map { $0.percentage($0.highlightChannels) }, tint: .orange)
             }
+            .frame(height: 13)
+            .help("Percentage of sampled preview pixels with at least one channel at 0 or 255.")
         }
     }
 
-    private func endpoint(_ label: String, symbol: String, percent: Double, tint: Color) -> some View {
-        Label {
-            Text(label + " " + percent.formatted(.number.precision(.fractionLength(1))) + "%")
+    private func endpoint(_ label: String, symbol: String, percent: Double?, tint: Color) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).foregroundStyle((percent ?? 0) >= 0.5 ? tint : Color.secondary)
+            Text(label).lineLimit(1)
+            Text(percent.map { $0.formatted(.number.precision(.fractionLength(1))) + "%" } ?? "—")
                 .monospacedDigit()
-        } icon: { Image(systemName: symbol).foregroundStyle(percent >= 0.5 ? tint : Color.secondary) }
+                .frame(width: 41, alignment: .trailing)
+        }
         .font(.system(size: 10))
         .foregroundStyle(.secondary)
     }
