@@ -9,14 +9,14 @@ struct WipePromptView: View {
         VStack(spacing: 12) {
             if vm.phase == .wipeCountdown, let seconds = vm.wipeCountdown {
                 Label {
-                    Text("Wiping card in \(seconds)s")
+                    Text("Wiping \(vm.card.volumeName) in \(seconds)s")
                         .monospacedDigit()
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                 }
                 .font(.system(size: 17, weight: .semibold))
-                .accessibilityLabel("Wiping card in \(seconds) seconds")
+                .accessibilityLabel("Wiping \(vm.card.volumeName) in \(seconds) seconds")
 
                 subtitle
 
@@ -31,40 +31,16 @@ struct WipePromptView: View {
                     .accessibilityLabel("Cancel wipe — keep the card's contents")
 
                     Button(role: .destructive) {
-                        app.requestWipeNowTapped(sessionID: vm.sessionID)
-                    } label: {
-                        Text("Wipe Now").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Skip the remaining countdown after confirmation. All final backup checks still run.")
-                }
-                .padding(.horizontal, 30)
-            } else if vm.phase == .awaitingWipeNowConfirmation {
-                Text("Wipe \(vm.card.volumeName) now?")
-                    .font(.system(size: 17, weight: .semibold))
-                Text("Permanently remove the \(vm.plannedFiles) verified files from this card after checking the backups again. Backup copies will remain. The countdown is paused.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                HStack(spacing: 8) {
-                    Button {
-                        app.resumeWipeCountdownTapped(sessionID: vm.sessionID)
-                    } label: {
-                        Text("Keep waiting").frame(maxWidth: .infinity)
-                    }
-                    .keyboardShortcut(.cancelAction)
-                    Button(role: .destructive) {
                         app.confirmWipeNowTapped(sessionID: vm.sessionID)
                     } label: {
                         Text("Wipe Now").frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .buttonStyle(.bordered)
+                    .help("Run the final backup checks now, then permanently erase the transfer files from this card.")
                 }
                 .padding(.horizontal, 30)
             } else {
-                Text("Wipe card now?")
+                Text("Wipe \(vm.card.volumeName)?")
                     .font(.system(size: 17, weight: .semibold))
 
                 subtitle
@@ -73,7 +49,7 @@ struct WipePromptView: View {
                     Button {
                         app.confirmWipeTapped()
                     } label: {
-                        Text("Wipe & eject").frame(maxWidth: .infinity)
+                        Text("Wipe Card").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.safe)
@@ -91,8 +67,10 @@ struct WipePromptView: View {
     }
 
     private var subtitle: some View {
-        Text("All \(vm.plannedFiles) files are checksum-verified on the NAS.")
+        Text("After checking backups, SD Offload will permanently erase the \(vm.plannedFiles) transfer files from this card.")
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
     }
 }

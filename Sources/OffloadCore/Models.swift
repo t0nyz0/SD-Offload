@@ -232,10 +232,13 @@ public struct WipeReport: Codable, Sendable, Equatable {
     public var blockers: [String]
     public var finishedAt: Date?
     public var manuallyClearedAfterSourceLoss: Bool?
+    /// The exact absent primary destinations displayed for a manual clear.
+    public var missingPrimaryPaths: [String]?
     public init(ran: Bool, filesDeleted: Int = 0, blockers: [String] = [], finishedAt: Date? = nil,
-                manuallyClearedAfterSourceLoss: Bool? = nil) {
+                manuallyClearedAfterSourceLoss: Bool? = nil, missingPrimaryPaths: [String]? = nil) {
         self.ran = ran; self.filesDeleted = filesDeleted; self.blockers = blockers; self.finishedAt = finishedAt
         self.manuallyClearedAfterSourceLoss = manuallyClearedAfterSourceLoss
+        self.missingPrimaryPaths = missingPrimaryPaths
     }
 }
 

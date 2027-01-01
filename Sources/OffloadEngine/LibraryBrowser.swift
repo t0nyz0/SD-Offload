@@ -10,7 +10,46 @@ public struct LibraryBrowser: Sendable {
         public let total: Int
     }
 
+    private final class InFlight: @unchecked Sendable {
+        private let lock = NSLock()
+        private var counts: [String: Int] = [:]
+
+        func update(_ path: String, by change: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            let count = counts[path, default: 0] + change
+            counts[path] = count > 0 ? count : nil
+        }
+
+        func snapshot() -> Set<String> {
+            lock.lock()
+            defer { lock.unlock() }
+            return Set(counts.keys)
+        }
+    }
+
+    private static let writes = InFlight()
+    static func startWriting(_ path: String) { writes.update(path, by: 1) }
+    static func finishWriting(_ path: String) { writes.update(path, by: -1) }
+
     public init() {}
+
+    /// Resolve only the newly committed files, without enumerating their folder.
+    public func committedEntries(_ paths: [String: Int64]) -> [LibraryEntry] {
+        let writing = Self.writes.snapshot()
+        return paths.compactMap { path, size in
+            let url = URL(fileURLWithPath: path)
+            guard !writing.contains(path), !url.lastPathComponent.hasPrefix("."),
+                  let kind = MediaKind.classify(ext: url.pathExtension),
+                  let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey,
+                                                                   .isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true,
+                  Int64(values.fileSize ?? -1) == size, let resolved = realpath(path, nil) else { return nil }
+            defer { free(resolved) }
+            return LibraryEntry(id: String(cString: resolved), name: url.lastPathComponent, kind: .media(kind),
+                                size: size, modified: values.contentModificationDate ?? .distantPast)
+        }
+    }
 
     /// Index IDs retain their original spelling. Resolve the root once, off the
     /// UI thread, so both legacy alias IDs and canonical enumeration IDs match.
@@ -40,6 +79,7 @@ public struct LibraryBrowser: Sendable {
         var folders: [LibraryEntry] = []
         var media: [LibraryEntry] = []
         progress(BrowseProgress(checked: 0, total: items.count))
+        let writing = Self.writes.snapshot()
         for (index, url) in items.enumerated() {
             try Task.checkCancellation()
             defer {
@@ -49,7 +89,7 @@ public struct LibraryBrowser: Sendable {
                 }
             }
             let name = url.lastPathComponent
-            if name.hasPrefix(".") { continue }
+            if name.hasPrefix(".") || writing.contains(url.path) { continue }
             guard let vals = try? url.resourceValues(forKeys: Set(keys)) else { continue }
             let modified = vals.contentModificationDate ?? .distantPast
             if vals.isDirectory == true {

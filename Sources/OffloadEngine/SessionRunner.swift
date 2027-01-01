@@ -39,7 +39,7 @@ public actor SessionRunner {
     private var hop1Tasks: [Task<Void, Never>] = []
     private var otherTasks: [Task<Void, Never>] = []
     private var samplerTask: Task<Void, Never>?
-    private var finalVerificationTask: Task<Void, Error>?
+    private var finalVerificationTask: Task<[[UUID: DestinationVerifier.Proof]], Error>?
     private nonisolated let verification = VerificationTracker()
     private nonisolated let nasActivity = NASActivityTracker()
     private var allSettledContinuation: CheckedContinuation<Void, Never>?
@@ -372,6 +372,7 @@ public actor SessionRunner {
             do {
                 try await uploadOne(file)
             } catch let suppressed as DestinationDeletionStore.Suppressed {
+                if await settleRecoveredDestination(file, relativePath: suppressed.relativePath) { continue }
                 await journal.transition(file: file.id,
                     to: .failed(.destinationUnwritable("Previously verified or intentionally deleted destination was left absent: \(suppressed.relativePath). The card and untransferred staging copy were preserved.")), in: sessionID)
                 emit(.attention(AttentionItem(severity: .warning, title: "Deleted destination left untouched",
@@ -412,6 +413,8 @@ public actor SessionRunner {
         var destRelPath = file.destRelPath
         var destURL = nasRoot.appendingPathComponent(destRelPath)
         let fm = FileManager.default
+        var withheldPath: String?
+        defer { if let withheldPath { LibraryBrowser.finishWriting(withheldPath) } }
 
         // A healthy share with a missing previously verified file can represent
         // a deliberate Finder/NAS deletion. Recovery must surface it, not write
@@ -451,7 +454,7 @@ public actor SessionRunner {
                         catch { await handleSecondaryFailure(file, error); return }
                         verification.finish(file, verified: true)
                         await journal.transition(file: file.id, to: .skippedDuplicate, in: sessionID)
-                        await finishFile(file)
+                        await finishFile(file, committedTo: destURL)
                         return
                     }
                 }
@@ -478,6 +481,8 @@ public actor SessionRunner {
             options.preallocate = false   // smbfs returns ENOTSUP; skip the wasted fcntl per file
             let meter = self.meter
             try await requireDestinationNotDeleted(file, relativePath: destRelPath)
+            LibraryBrowser.startWriting(destURL.path)
+            withheldPath = destURL.path
             let result = try await ChunkedIO.copyAndHash(from: stagedURL, to: writeURL, options: options,
                                                          gate: pauseGate, phase: { [nasActivity] in nasActivity.copyPhase($0, file: file.id) }) { meter.addBytes($0, stage: .nasWrite) }
             // Bonus integrity: the bytes we just read from staging must still
@@ -528,9 +533,19 @@ public actor SessionRunner {
         verification.begin(file)
         var verified = false
         defer { verification.finish(file, verified: verified) }
-        let nasHash = try await ChunkedIO.hashFile(destURL, noCache: true, gate: pauseGate) { [verification] in
-            meter.addBytes($0, stage: .nasVerify)
-            verification.add($0, file: file.id)
+        let nasHash: String
+        do {
+            nasHash = try await ChunkedIO.hashFile(destURL, noCache: true, gate: pauseGate) { [verification] in
+                meter.addBytes($0, stage: .nasVerify)
+                verification.add($0, file: file.id)
+            }
+        } catch let error as OffloadError {
+            if case .ioError(let code, let stage) = error.failure, code == ENOENT, stage == "open for verify",
+               await settleRecoveredDestination(file, relativePath: destRelPath) {
+                verified = true
+                return
+            }
+            throw error
         }
         verified = nasHash == sourceHash
         if nasHash == sourceHash {
@@ -540,7 +555,9 @@ public actor SessionRunner {
             do { try await copyToSecondary(file, from: stagedURL, sourceHash: sourceHash, destRelPath: destRelPath) }
             catch { await handleSecondaryFailure(file, error); return }
             await journal.transition(file: file.id, to: .nasVerified, in: sessionID)
-            await finishFile(file)
+            if let withheldPath { LibraryBrowser.finishWriting(withheldPath) }
+            withheldPath = nil
+            await finishFile(file, committedTo: destURL)
         } else {
             // One re-upload from staging; if that fails again the file is
             // failed and the card is NEVER wiped.
@@ -564,6 +581,27 @@ public actor SessionRunner {
         }
     }
 
+    private nonisolated func settleRecoveredDestination(_ file: FileRecord, relativePath: String) async -> Bool {
+        guard let sourceHash = file.sourceHashHex,
+              let record = await journal.session(id: sessionID) else { return false }
+        var resolved = file
+        resolved.destRelPath = relativePath
+        do {
+            try await DestinationVerifier.verifyRecoveredFile(resolved, root: config.nasRootPath,
+                expected: sourceHash, deletions: deletionStore, since: record.startedAt)
+        } catch { return false }
+        do {
+            try await copyToSecondary(resolved, from: staging.stagedURL(session: sessionID, file: file),
+                                      sourceHash: sourceHash, destRelPath: relativePath)
+        } catch {
+            await handleSecondaryFailure(file, error)
+            return true
+        }
+        await journal.transition(file: file.id, to: .nasVerified, in: sessionID)
+        await finishFile(file)
+        return true
+    }
+
     private nonisolated func requireDestinationNotDeleted(_ file: FileRecord, relativePath: String,
                                                           root: String? = nil) async throws {
         let archive = root ?? config.nasRootPath
@@ -581,7 +619,8 @@ public actor SessionRunner {
         }
     }
 
-    private func finishFile(_ file: FileRecord) async {
+    private func finishFile(_ file: FileRecord, committedTo url: URL? = nil) async {
+        if let url { emit(.libraryFileCommitted(path: url.path, size: file.size)) }
         if config.keepStagedDays <= 0 {
             do {
                 // Persist the terminal NAS/hash/path checkpoint BEFORE freeing
@@ -972,9 +1011,15 @@ public actor SessionRunner {
         await executeWipe()
     }
 
+    private struct MissingPrimary: LocalizedError {
+        let paths: [String]
+        var errorDescription: String? { "Missing NAS files: " + paths.joined(separator: ", ") }
+    }
+
     private func executeWipe() async {
         await markPhase("wipe")
         guard let record = await journal.session(id: sessionID) else { return }
+        let backupProofs: [[UUID: DestinationVerifier.Proof]]
         do {
             try await Wiper.restoreInterruptedClaims(files: record.files, root: card.mountPath)
             try await journal.flushNow(sessionID)
@@ -982,21 +1027,30 @@ public actor SessionRunner {
                 throw OffloadError(.nasUnavailable)
             }
             publishWipePhase(.verifyingDestination)
-            let task = Task { [verification, config] in
-                verification.reset(files: record.files, label: "Final NAS safety check")
-                try await DestinationVerifier.verify(files: record.files, root: config.nasRootPath, tracker: verification)
+            let task = Task { [verification, config, deletionStore] in
+                var proofs: [[UUID: DestinationVerifier.Proof]] = []
                 if let secondary = config.secondaryDestPath {
                     verification.reset(files: record.files, label: "Checking second backup")
-                    try await DestinationVerifier.verify(files: record.files, root: secondary, tracker: verification)
+                    proofs.append(try await DestinationVerifier.verify(files: record.files, root: secondary, tracker: verification))
+                }
+                verification.reset(files: record.files, label: "Final NAS safety check")
+                do {
+                    proofs.append(try await DestinationVerifier.verify(files: record.files, root: config.nasRootPath,
+                        tracker: verification, deletions: deletionStore, since: record.startedAt))
+                    return proofs
+                } catch let missing as DestinationVerifier.Missing {
+                    throw MissingPrimary(paths: missing.paths)
                 }
             }
             finalVerificationTask = task
             defer { finalVerificationTask = nil }
-            try await task.value
+            backupProofs = try await task.value
             guard !cancelled, !wipeCancelled else { throw CancellationError() }
         } catch {
-            let reason = "Final destination verification blocked erasure: \(error)"
-            await journal.setWipeReport(WipeReport(ran: false, blockers: [reason], finishedAt: Date()), in: sessionID)
+            let reason = "Final destination verification blocked erasure: \(error.localizedDescription)"
+            let missing = (error as? MissingPrimary)?.paths
+            await journal.setWipeReport(WipeReport(ran: false, blockers: [reason], finishedAt: Date(),
+                                                  missingPrimaryPaths: missing), in: sessionID)
             emit(.attention(AttentionItem(severity: .error, title: "Card NOT erased", detail: reason)))
             await markPhaseEnd("wipe")
             await finalize(state: .doneWipeBlocked, record: record)
@@ -1023,8 +1077,8 @@ public actor SessionRunner {
                                         cardTokenOnCard: cardTokenOnCard,
                                         secondaryDestRoot: config.secondaryDestPath)
 
-        guard verdict.allowed else {
-            let blockers = verdict.blockers.map(\.description)
+        guard verdict.allowed, !cancelled, !wipeCancelled else {
+            let blockers = cancelled || wipeCancelled ? ["declined by user"] : verdict.blockers.map(\.description)
             await journal.setWipeReport(WipeReport(ran: false, blockers: blockers, finishedAt: Date()), in: sessionID)
             emit(.attention(AttentionItem(severity: .warning,
                                           title: "Card not wiped",
@@ -1040,7 +1094,12 @@ public actor SessionRunner {
         publishErasureProgress(0, total: verdict.deletions.count, force: true)
         publishWipePhase(.wiping)
         let result = await Wiper.execute(deletions: verdict.deletions, journal: journal,
-                                         sessionID: sessionID, fileIDs: [:], onProgress: { [self] cleared, total in
+                                         sessionID: sessionID, fileIDs: [:], validateBackup: { id in
+            for copies in backupProofs {
+                guard let proof = copies[id] else { throw OffloadError(.internalError("Missing verified backup evidence.")) }
+                try proof.validate()
+            }
+        }, onProgress: { [self] cleared, total in
             await publishErasureProgress(cleared, total: total)
         })
         publishErasureProgress(result.filesDeleted, total: verdict.deletions.count, force: true)
@@ -1262,24 +1321,10 @@ public actor SessionRunner {
 
     /// Only skips the delay. executeWipe still re-verifies every destination and
     /// evaluates WipeGate, including source identity, before any deletion.
-    public func requestWipeNow() {
+    public func confirmWipeNow() {
         guard wipeCountdownContinuation != nil, wipePhase == .wipeCountdown,
               cardPresent, !cancelled, !wipeCancelled else { return }
-        invalidateWipeCountdownTick()
-        publishWipePhase(.awaitingWipeNowConfirmation)
-    }
-
-    public func confirmWipeNow() {
-        guard wipeCountdownContinuation != nil, wipePhase == .awaitingWipeNowConfirmation,
-              cardPresent, !cancelled, !wipeCancelled else { return }
         finishWipeCountdown(proceed: true)
-    }
-
-    public func resumeWipeCountdown() {
-        guard wipeCountdownContinuation != nil, wipePhase == .awaitingWipeNowConfirmation,
-              !cancelled, !wipeCancelled else { return }
-        publishWipePhase(.wipeCountdown)
-        scheduleWipeCountdownTick()
     }
 
     private func invalidateWipeCountdownTick() {

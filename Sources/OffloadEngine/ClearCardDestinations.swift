@@ -48,9 +48,14 @@ struct ClearCardDestinations: Sendable {
         }
     }
 
-    func verify(files: [FileRecord], tracker: VerificationTracker) async throws -> VerifiedCopies {
+    func verify(files: [FileRecord], tracker: VerificationTracker,
+                missingPrimaryPaths: Set<String> = []) async throws -> VerifiedCopies {
         guard !files.isEmpty else { throw Self.blocked("There are no verified files to check.") }
-        let first = try await verify(files, at: primary, tracker: tracker, label: "Checking NAS copies")
+        let existing = files.filter { !missingPrimaryPaths.contains($0.destRelPath) }
+        let missing = Dictionary(uniqueKeysWithValues: files.filter { missingPrimaryPaths.contains($0.destRelPath) }
+            .map { ($0.id, $0.destRelPath) })
+        try await ChunkedIO.blocking { try primary.verifyMissing(missing.values) }
+        let first = try await verify(existing, at: primary, tracker: tracker, label: "Checking NAS copies")
         let second: [UUID: FileProof]
         if let secondary {
             second = try await verify(files, at: secondary, tracker: tracker, label: "Checking second backup")
@@ -64,7 +69,7 @@ struct ClearCardDestinations: Sendable {
         } else {
             second = [:]
         }
-        return VerifiedCopies(destinations: self, primaryFiles: first, secondaryFiles: second)
+        return VerifiedCopies(destinations: self, primaryFiles: first, secondaryFiles: second, missingPrimaryFiles: missing)
     }
 
     private func validateNAS() throws {
@@ -109,12 +114,14 @@ struct ClearCardDestinations: Sendable {
         private let destinations: ClearCardDestinations
         private let primaryFiles: [UUID: FileProof]
         private let secondaryFiles: [UUID: FileProof]
+        private let missingPrimaryFiles: [UUID: String]
 
         fileprivate init(destinations: ClearCardDestinations, primaryFiles: [UUID: FileProof],
-                         secondaryFiles: [UUID: FileProof]) {
+                         secondaryFiles: [UUID: FileProof], missingPrimaryFiles: [UUID: String]) {
             self.destinations = destinations
             self.primaryFiles = primaryFiles
             self.secondaryFiles = secondaryFiles
+            self.missingPrimaryFiles = missingPrimaryFiles
         }
 
         /// Check that the names still refer to the files just read, even when the
@@ -122,6 +129,7 @@ struct ClearCardDestinations: Sendable {
         func validate() throws {
             try destinations.validate()
             try validate(primaryFiles.values, at: destinations.primary)
+            try destinations.primary.verifyMissing(missingPrimaryFiles.values)
             if let secondary = destinations.secondary { try validate(secondaryFiles.values, at: secondary) }
             try destinations.validate()
         }
@@ -129,10 +137,13 @@ struct ClearCardDestinations: Sendable {
         /// Check one file's backups before the corresponding source is unlinked.
         func validate(fileID: UUID) throws {
             try destinations.validate()
-            guard let primary = primaryFiles[fileID] else {
+            if let primary = primaryFiles[fileID] {
+                try validate([primary], at: destinations.primary)
+            } else if let path = missingPrimaryFiles[fileID] {
+                try destinations.primary.verifyMissing([path])
+            } else {
                 throw ClearCardDestinations.blocked("There is no fresh NAS verification for this file.")
             }
-            try validate([primary], at: destinations.primary)
             if let secondary = destinations.secondary {
                 guard let file = secondaryFiles[fileID] else {
                     throw ClearCardDestinations.blocked("There is no fresh second-backup verification for this file.")
@@ -211,6 +222,20 @@ struct ClearCardDestinations: Sendable {
             }
         }
 
+        func verifyMissing(_ paths: some Sequence<String>) throws {
+            let fd = try openVerified()
+            defer { close(fd) }
+            for path in paths {
+                do {
+                    let existing = try openFile(path, under: fd)
+                    close(existing)
+                    throw ClearCardDestinations.blocked("A listed missing NAS file reappeared: \(path).")
+                } catch is DestinationVerifier.Missing {
+                    continue
+                }
+            }
+        }
+
         func openFile(_ relativePath: String, under rootFD: Int32) throws -> Int32 {
             let blocked = ClearCardDestinations.blocked("Missing or invalid backup: \(relativePath).")
             let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
@@ -223,6 +248,7 @@ struct ClearCardDestinations: Sendable {
             defer { close(parent) }
             for component in parts.dropLast() {
                 let next = openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                if next < 0, errno == ENOENT { throw DestinationVerifier.Missing(paths: [relativePath]) }
                 guard next >= 0 else { throw blocked }
                 close(parent)
                 parent = next
@@ -230,6 +256,7 @@ struct ClearCardDestinations: Sendable {
                 guard fstat(parent, &metadata) == 0, metadata.st_dev == device else { throw blocked }
             }
             let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if fd < 0, errno == ENOENT { throw DestinationVerifier.Missing(paths: [relativePath]) }
             guard fd >= 0 else { throw blocked }
             return fd
         }

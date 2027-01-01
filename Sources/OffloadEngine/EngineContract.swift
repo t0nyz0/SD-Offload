@@ -5,7 +5,7 @@ import OffloadCore
 
 public enum EnginePhase: String, Sendable {
     case idle, awaitingConsent, scanning, transferring, waitingForNAS,
-         wipeCountdown, awaitingWipeNowConfirmation, awaitingWipeConsent, verifyingDestination, wiping, ejecting,
+         wipeCountdown, awaitingWipeConsent, verifyingDestination, wiping, ejecting,
          done, doneWipeBlocked, failed, pausedCardGone, pausedByUser, cancelled
 }
 
@@ -99,6 +99,7 @@ public enum EngineEvent: Sendable {
     case erasureProgress(ErasureProgress)
     case attention(AttentionItem)
     case safeToRemove(cardName: String)
+    case libraryFileCommitted(path: String, size: Int64)
     case completed(SessionRecord)
     case sessionFailed(SessionRecord, AttentionItem)
     case nasGlance(NASGlance)
@@ -122,9 +123,7 @@ public protocol EngineControlling: AnyObject {
     func confirmWipe()
     func cancelWipe()
     /// Pause an active countdown for explicit, session-scoped early-wipe consent.
-    func requestWipeNow(sessionID: UUID)
     func confirmWipeNow(sessionID: UUID)
-    func resumeWipeCountdown(sessionID: UUID)
     func eject()
     func retry()
     func retryWipe(sessionID: UUID)

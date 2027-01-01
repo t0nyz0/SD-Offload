@@ -9,6 +9,7 @@ public struct ClearCardOffer: Equatable, Sendable {
     public let sessionID: UUID
     public let card: CardInfo
     public let missingPaths: [String]
+    public var missingPrimaryPaths: [String] = []
 }
 
 /// An explicit clear accepts only missing source opens from the failed transfer.
@@ -17,6 +18,7 @@ struct ClearCardPlan: Sendable {
     let missingPaths: [String]
     let survivors: [FileRecord]
     let directories: Set<String>
+    let missingPrimaryPaths: [String]
 
     init?(record: SessionRecord) {
         guard record.state == .doneWipeBlocked,
@@ -52,8 +54,12 @@ struct ClearCardPlan: Sendable {
                 return nil
             }
         }
-        guard !missing.isEmpty, !survivors.isEmpty, paths.isDisjoint(with: directories) else { return nil }
+        let missingPrimary = Set(record.wipeReport?.missingPrimaryPaths ?? [])
+        guard !survivors.isEmpty, paths.isDisjoint(with: directories),
+              missing.isEmpty != missingPrimary.isEmpty,
+              missingPrimary.isSubset(of: Set(survivors.map(\.destRelPath))) else { return nil }
         self.missingPaths = missing.sorted()
+        self.missingPrimaryPaths = missingPrimary.sorted()
         self.survivors = survivors
         self.directories = directories
     }

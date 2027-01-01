@@ -81,7 +81,8 @@ public actor Journal {
         var checkpoint = record
         checkpoint.wipeReport = WipeReport(ran: true, blockers: [
             "Manual card clear did not record completion. Check the card contents and keep any .offload-recovery- items."
-        ], manuallyClearedAfterSourceLoss: true)
+        ], manuallyClearedAfterSourceLoss: record.wipeReport?.missingPrimaryPaths == nil,
+           missingPrimaryPaths: record.wipeReport?.missingPrimaryPaths)
         let activeURL = fileURL(record.id)
         try JSONIO.saveDurable(checkpoint, to: activeURL)
         do {

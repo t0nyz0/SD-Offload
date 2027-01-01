@@ -14,7 +14,7 @@ struct PopoverRootView: View {
                         DoneView(vm: vm)
                     case .failed, .doneWipeBlocked:
                         AttentionView(vm: vm)
-                    case .wipeCountdown, .awaitingWipeNowConfirmation, .awaitingWipeConsent:
+                    case .wipeCountdown, .awaitingWipeConsent:
                         WipePromptView(vm: vm)
                     case .cancelled, .idle:
                         IdleView()

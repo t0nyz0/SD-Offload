@@ -138,7 +138,7 @@ struct SessionDetailView: View {
 
                 if let report = record.wipeReport, !report.blockers.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(report.manuallyClearedAfterSourceLoss == true ? "Card clear details" : "Why the card wasn't wiped")
+                        Text((report.manuallyClearedAfterSourceLoss == true || report.missingPrimaryPaths != nil && report.ran) ? "Card clear details" : "Why the card wasn't wiped")
                             .font(.headline)
                         ForEach(report.blockers, id: \.self) { blocker in
                             Label(blocker, systemImage: "exclamationmark.circle")

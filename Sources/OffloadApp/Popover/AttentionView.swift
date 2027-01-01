@@ -6,7 +6,7 @@ struct AttentionView: View {
     var vm: SessionViewModel
 
     var body: some View {
-        if let offer = app.clearCardConfirmation, vm.clearCardOffer == offer {
+        if let offer = vm.clearCardOffer, vm.phase == .doneWipeBlocked {
             ClearCardConfirmationView(offer: offer)
         } else {
             attention
@@ -67,13 +67,6 @@ struct AttentionView: View {
             }
             .padding(.horizontal, 30)
 
-            if vm.phase == .doneWipeBlocked, let offer = vm.clearCardOffer {
-                Button("Clear Card Anyway…", role: .destructive) {
-                    app.requestClearCardTapped(offerID: offer.id)
-                }
-                .buttonStyle(.bordered)
-            }
-
             if vm.completed?.canRetryWipe == true {
                 Text("Checks your NAS copies, then retries erasure. No photos are copied again.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -102,22 +95,26 @@ private struct ClearCardConfirmationView: View {
             }
             .multilineTextAlignment(.center)
 
-            Text("SD Offload will check the saved copies again, then permanently erase only the verified files from this transfer on this card.")
+            Text(offer.missingPrimaryPaths.isEmpty
+                 ? "SD Offload will check the saved copies again, then permanently erase the verified transfer files from this card."
+                 : "The listed NAS files are missing. Clearing permanently erases the original copies on this card, including these files. SD Offload will recheck all other required backups.")
                 .font(.system(size: 12))
                 .multilineTextAlignment(.center)
 
             VStack(alignment: .leading, spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Files missing during the transfer")
+                    Text(offer.missingPrimaryPaths.isEmpty ? "Files missing during the transfer" : "Missing NAS files")
                         .font(.system(size: 11, weight: .semibold))
-                    Text("No verified copy was recorded for these files.")
+                    Text(offer.missingPrimaryPaths.isEmpty
+                         ? "No verified copy was recorded for these files."
+                         : "If there is no other copy, these photos will be lost.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
-                        ForEach(offer.missingPaths.indices, id: \.self) { index in
-                            Text(verbatim: offer.missingPaths[index])
+                        ForEach(offer.missingPrimaryPaths.isEmpty ? offer.missingPaths : offer.missingPrimaryPaths, id: \.self) { path in
+                            Text(verbatim: path)
                                 .font(.system(size: 11, design: .monospaced))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -141,7 +138,7 @@ private struct ClearCardConfirmationView: View {
                 Button(role: .destructive) {
                     app.confirmClearCardTapped(offerID: offer.id)
                 } label: {
-                    Text("Erase Card").frame(maxWidth: .infinity)
+                    Text("Clear Card Anyway").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
             }
@@ -149,6 +146,5 @@ private struct ClearCardConfirmationView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
         .onExitCommand { app.cancelClearCardConfirmation(offerID: offer.id) }
-        .onDisappear { app.cancelClearCardConfirmation(offerID: offer.id) }
     }
 }

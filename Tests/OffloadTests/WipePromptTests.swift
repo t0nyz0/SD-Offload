@@ -29,7 +29,6 @@ final class WipePromptTests: XCTestCase {
     private final class Engine: EngineControlling {
         let events: AsyncStream<EngineEvent>
         let continuation: AsyncStream<EngineEvent>.Continuation
-        var resumed: [UUID] = []
         var requested: [UUID] = []
         var confirmedClears: [UUID] = []
         init() {
@@ -44,9 +43,7 @@ final class WipePromptTests: XCTestCase {
         func cancel() {}
         func confirmWipe() {}
         func cancelWipe() {}
-        func requestWipeNow(sessionID: UUID) { requested.append(sessionID) }
-        func confirmWipeNow(sessionID: UUID) {}
-        func resumeWipeCountdown(sessionID: UUID) { resumed.append(sessionID) }
+        func confirmWipeNow(sessionID: UUID) { requested.append(sessionID) }
         func eject() {}
         func retry() {}
         func retryWipe(sessionID: UUID) {}
@@ -84,35 +81,16 @@ final class WipePromptTests: XCTestCase {
     }
 
     @MainActor
-    func testClosingBeforeConfirmationEventResumesUnseenPrompt() async throws {
-        // Each app owns only an injected mock, never the real card watcher.
+    func testWipeNowDispatchesOneSessionBoundIntent() async throws {
         let engine = Engine(), id = UUID(), state = AppState(engine: engine)
+        defer { engine.continuation.finish() }
         engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
         engine.continuation.yield(.phase(.wipeCountdown))
         try await waitUntil { state.session?.phase == .wipeCountdown }
         state.popoverVisible = true
-        state.requestWipeNowTapped(sessionID: id)
+        state.confirmWipeNowTapped(sessionID: id)
         state.popoverVisible = false
         XCTAssertEqual(engine.requested, [id])
-        XCTAssertEqual(engine.resumed, [id])
-        engine.continuation.yield(.phase(.awaitingWipeNowConfirmation))
-        try await waitUntil { engine.resumed.count == 2 }
-        XCTAssertEqual(engine.resumed, [id, id])
-        engine.continuation.finish()
-    }
-
-    @MainActor
-    func testClosingAfterCardRemovalStillResumesPendingCountdown() async throws {
-        let engine = Engine(), id = UUID(), state = AppState(engine: engine)
-        engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
-        try await waitUntil { state.session?.sessionID == id }
-        state.popoverVisible = true
-        engine.continuation.yield(.phase(.awaitingWipeNowConfirmation))
-        engine.continuation.yield(.phase(.pausedCardGone))
-        try await waitUntil { state.session?.phase == .pausedCardGone }
-        state.popoverVisible = false
-        XCTAssertEqual(engine.resumed, [id])
-        engine.continuation.finish()
     }
 
     @MainActor
@@ -126,50 +104,36 @@ final class WipePromptTests: XCTestCase {
         engine.continuation.yield(.phase(.doneWipeBlocked))
         engine.continuation.yield(.clearCardOffer(offer))
         try await waitUntil { app.session?.clearCardOffer == offer }
-        app.popoverVisible = true
-
         app.confirmClearCardTapped(offerID: offer.id)
         XCTAssertTrue(engine.confirmedClears.isEmpty)
-
-        app.requestClearCardTapped(offerID: offer.id)
-        XCTAssertEqual(app.clearCardConfirmation, offer)
+        app.popoverVisible = true
         app.cancelClearCardConfirmation(offerID: offer.id)
         app.confirmClearCardTapped(offerID: offer.id)
         XCTAssertTrue(engine.confirmedClears.isEmpty)
 
-        app.requestClearCardTapped(offerID: offer.id)
+        engine.continuation.yield(.clearCardOffer(offer))
+        try await waitUntil { app.session?.clearCardOffer == offer }
         app.confirmClearCardTapped(offerID: UUID())
         XCTAssertTrue(engine.confirmedClears.isEmpty)
         app.confirmClearCardTapped(offerID: offer.id)
         app.confirmClearCardTapped(offerID: offer.id)
         XCTAssertEqual(engine.confirmedClears, [offer.id])
-        XCTAssertNil(app.clearCardConfirmation)
+        XCTAssertNil(app.session?.clearCardOffer)
     }
 
     @MainActor
-    func testClosingPopoverAndCardRemovalDiscardClearCardConfirmation() async throws {
+    func testCardRemovalInvalidatesInlineClearAction() async throws {
         let engine = Engine(), app = AppState(engine: engine), id = UUID()
         defer { engine.continuation.finish() }
-        let offer = ClearCardOffer(id: UUID(), sessionID: id, card: card,
-                                  missingPaths: ["DCIM/IMG_001.JPG"])
+        let offer = ClearCardOffer(id: UUID(), sessionID: id, card: card, missingPaths: [],
+                                   missingPrimaryPaths: ["saved/IMG_001.JPG"])
         engine.continuation.yield(.sessionStarted(sessionID: id, card: card, resumed: false))
         engine.continuation.yield(.phase(.doneWipeBlocked))
         engine.continuation.yield(.clearCardOffer(offer))
         try await waitUntil { app.session?.clearCardOffer == offer }
-
         app.popoverVisible = true
-        app.requestClearCardTapped(offerID: offer.id)
-        app.popoverVisible = false
-        app.popoverVisible = true
-        XCTAssertNil(app.clearCardConfirmation)
-        app.confirmClearCardTapped(offerID: offer.id)
-        XCTAssertTrue(engine.confirmedClears.isEmpty)
-
-        app.requestClearCardTapped(offerID: offer.id)
-        XCTAssertEqual(app.clearCardConfirmation, offer)
         engine.continuation.yield(.cardGone)
         try await waitUntil { app.session?.clearCardOffer == nil }
-        XCTAssertNil(app.clearCardConfirmation)
         app.confirmClearCardTapped(offerID: offer.id)
         XCTAssertTrue(engine.confirmedClears.isEmpty)
     }
@@ -185,8 +149,6 @@ final class WipePromptTests: XCTestCase {
         engine.continuation.yield(.clearCardOffer(offer))
         try await waitUntil { app.session?.clearCardOffer == offer }
         app.popoverVisible = true
-        app.requestClearCardTapped(offerID: offer.id)
-        XCTAssertEqual(app.clearCardConfirmation, offer)
 
         let newID = UUID()
         engine.continuation.yield(.sessionStarted(sessionID: newID, card: card, resumed: false))
@@ -194,7 +156,6 @@ final class WipePromptTests: XCTestCase {
         engine.continuation.yield(.phase(.doneWipeBlocked))
         try await waitUntil { app.session?.sessionID == newID && app.session?.phase == .doneWipeBlocked }
         XCTAssertNil(app.session?.clearCardOffer)
-        XCTAssertNil(app.clearCardConfirmation)
         app.confirmClearCardTapped(offerID: offer.id)
         XCTAssertTrue(engine.confirmedClears.isEmpty)
     }
@@ -240,7 +201,7 @@ final class WipePromptTests: XCTestCase {
         let engine = Engine(), app = AppState(engine: engine)
         let vm = SessionViewModel(sessionID: UUID(), card: card, resumed: false)
         vm.plannedFiles = 412; vm.wipeCountdown = 4
-        for phase in [EnginePhase.wipeCountdown, .awaitingWipeNowConfirmation, .awaitingWipeConsent] {
+        for phase in [EnginePhase.wipeCountdown, .awaitingWipeConsent] {
             vm.phase = phase
             let renderer = ImageRenderer(content: WipePromptView(vm: vm).environment(app)
                 .frame(width: 360).background(Color(nsColor: .windowBackgroundColor)))
@@ -305,7 +266,6 @@ final class WipePromptTests: XCTestCase {
         try await waitUntil { app.session?.clearCardOffer == offer }
         let vm = try XCTUnwrap(app.session)
         app.popoverVisible = true
-        app.requestClearCardTapped(offerID: offer.id)
 
         for scheme in [ColorScheme.light, .dark] {
             let renderer = ImageRenderer(content: AttentionView(vm: vm).environment(app)

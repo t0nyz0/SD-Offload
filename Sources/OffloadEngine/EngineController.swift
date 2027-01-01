@@ -31,14 +31,8 @@ public final class EngineController: EngineControlling, @unchecked Sendable {
     public func cancel() { Task { await coordinator.cancel() } }
     public func confirmWipe() { Task { await coordinator.runner?.confirmWipe() } }
     public func cancelWipe() { Task { await coordinator.runner?.cancelWipe() } }
-    public func requestWipeNow(sessionID: UUID) {
-        Task { await coordinator.controlWipeCountdown(sessionID: sessionID, action: .request) }
-    }
     public func confirmWipeNow(sessionID: UUID) {
-        Task { await coordinator.controlWipeCountdown(sessionID: sessionID, action: .confirm) }
-    }
-    public func resumeWipeCountdown(sessionID: UUID) {
-        Task { await coordinator.controlWipeCountdown(sessionID: sessionID, action: .resume) }
+        Task { await coordinator.confirmWipeNow(sessionID: sessionID) }
     }
     public func eject() { Task { await coordinator.eject() } }
     public func retry() { Task { await coordinator.retry() } }
@@ -475,7 +469,7 @@ actor Coordinator {
            let origin = clearCardOrigin, origin.sessionID == finished.sessionID,
            runner === finished, queue.isEmpty {
             let offer = ClearCardOffer(id: UUID(), sessionID: record.id, card: origin.volume.info,
-                                       missingPaths: plan.missingPaths)
+                                       missingPaths: plan.missingPaths, missingPrimaryPaths: plan.missingPrimaryPaths)
             clearCardOffer = offer
             emit(.clearCardOffer(offer))
         } else {
@@ -606,15 +600,9 @@ actor Coordinator {
 
     // MARK: - Misc intents
 
-    enum WipeCountdownAction { case request, confirm, resume }
-
-    func controlWipeCountdown(sessionID: UUID, action: WipeCountdownAction) async {
+    func confirmWipeNow(sessionID: UUID) async {
         guard let runner, runner.sessionID == sessionID else { return }
-        switch action {
-        case .request: await runner.requestWipeNow()
-        case .confirm: await runner.confirmWipeNow()
-        case .resume: await runner.resumeWipeCountdown()
-        }
+        await runner.confirmWipeNow()
     }
 
     func cancel() async {
@@ -681,6 +669,9 @@ actor Coordinator {
         pendingCandidates.removeValue(forKey: record.cardVolumeUUID)
         emit(.sessionStarted(sessionID: record.id, card: volume.info, resumed: false))
         emit(.planned(files: record.fileCount, bytes: record.files.reduce(0) { $0 + $1.size }))
+        if volume.insertion != nil {
+            clearCardOrigin = ClearCardOrigin(sessionID: record.id, volume: volume)
+        }
         launchRunner(sessionID: record.id, card: volume.info, config: config,
                      staging: StagingStore(rootPath: config.stagingRootPath), wipeOnly: true)
     }
@@ -734,6 +725,7 @@ actor Coordinator {
             guard !libraryMigrationBlocksIngest(),
                   let record = await journal.historySession(id: offer.sessionID),
                   let plan = ClearCardPlan(record: record), plan.missingPaths == offer.missingPaths,
+                  plan.missingPrimaryPaths == offer.missingPrimaryPaths,
                   record.cardVolumeUUID == card.volumeUUID, let token = record.cardSessionToken else {
                 throw OffloadError(.internalError("The failed transfer is no longer eligible."))
             }
@@ -748,7 +740,8 @@ actor Coordinator {
             }
             tracker.reset(files: plan.survivors, label: "Checking card files")
             let deletions = try await source.prepare(plan: plan, tracker: tracker)
-            let backups = try await destinations.verify(files: plan.survivors, tracker: tracker)
+            let backups = try await destinations.verify(files: plan.survivors, tracker: tracker,
+                                                        missingPrimaryPaths: Set(plan.missingPrimaryPaths))
             verificationUpdates.cancel()
             let currentConfig = await configProvider()
             guard !libraryMigrationBlocksIngest(), config.nasRootPath == currentConfig.nasRootPath,
@@ -785,9 +778,11 @@ actor Coordinator {
 
     private func finishCardClear(record: SessionRecord, result: Wiper.Result, expected: Int) async {
         let stopped = result.stoppedEarly ?? (result.filesDeleted == expected ? nil : "Some approved files remain on the card.")
+        let missingPrimary = record.wipeReport?.missingPrimaryPaths
         let report = WipeReport(ran: true, filesDeleted: result.filesDeleted,
                                 blockers: stopped.map { [$0] } ?? [], finishedAt: Date(),
-                                manuallyClearedAfterSourceLoss: true)
+                                manuallyClearedAfterSourceLoss: missingPrimary == nil,
+                                missingPrimaryPaths: missingPrimary)
         await journal.setWipeReport(report, in: record.id)
         var updated = await journal.session(id: record.id) ?? record
         updated.wipeReport = report
@@ -800,7 +795,7 @@ actor Coordinator {
                 cardWiped: result.filesDeleted > 0)))
         } else {
             emit(.cardClearedAfterFailedTransfer(updated, AttentionItem(severity: .info, title: "Card cleared",
-                detail: "\(result.filesDeleted) verified files cleared. The missing files are still recorded as failed.\(historyNote)",
+                detail: "\(result.filesDeleted) files cleared. The missing files remain listed in History.\(historyNote)",
                 cardWiped: true)))
         }
         emit(.phase(.doneWipeBlocked))

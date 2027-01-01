@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OffloadCore
 
@@ -10,6 +11,13 @@ public struct DestinationDeletionStore: Sendable {
         let relativePath: String
         let size: Int64
         let recordedAt: Date
+        let recordedAtSeconds: TimeInterval?
+        var recovery: Recovery?
+    }
+    struct Recovery: Codable, Sendable {
+        let path: String
+        let device: Int32
+        let inode: UInt64
     }
     private static let lock = NSLock()
     public let file: URL
@@ -43,10 +51,45 @@ public struct DestinationDeletionStore: Sendable {
         }
         var entries = try load()
         let entry = Entry(id: UUID(), archive: base,
-            relativePath: String(path.dropFirst(base.count + 1)), size: size, recordedAt: now)
+            relativePath: String(path.dropFirst(base.count + 1)), size: size, recordedAt: now,
+            recordedAtSeconds: now.timeIntervalSinceReferenceDate)
         entries.append(entry)
         try JSONIO.saveDurable(entries, to: file)
         return entry.id
+    }
+
+    func complete(_ id: UUID, movedTo url: URL, original: stat) throws {
+        var moved = stat()
+        guard lstat(url.path, &moved) == 0, moved.st_mode & S_IFMT == S_IFREG,
+              moved.st_dev == original.st_dev, moved.st_ino == original.st_ino else { return }
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        var entries = try load()
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].recovery = Recovery(path: url.path, device: moved.st_dev, inode: moved.st_ino)
+        try JSONIO.saveDurable(entries, to: file)
+    }
+
+    func recovery(for record: FileRecord, root: String, since: Date) async throws -> Recovery? {
+        for attempt in 0...20 {
+            let latest = try await ChunkedIO.blocking { try latestDeletion(for: record, root: root, since: since) }
+            guard let latest else { return nil }
+            if let recovery = latest.recovery { return recovery }
+            // The Library moves first and records the resulting file before
+            // returning to its caller. Give that transaction time to finish.
+            if attempt < 20 { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        return nil
+    }
+
+    private func latestDeletion(for record: FileRecord, root: String, since: Date) throws -> Entry? {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let base = archive(root)
+        return try load().reversed().first {
+            $0.archive == base && $0.relativePath == record.destRelPath
+                && ($0.recordedAtSeconds ?? $0.recordedAt.timeIntervalSinceReferenceDate) >= since.timeIntervalSinceReferenceDate
+        }
     }
 
     func revoke(_ id: UUID) throws {

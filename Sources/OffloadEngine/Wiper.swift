@@ -30,12 +30,14 @@ struct Wiper {
                         fileIDs: [UUID: WipeGate.PlannedDeletion],
                         exclusiveRename: @escaping ExclusiveRename = liveExclusiveRename,
                         pinnedCard: PinnedCard? = nil,
+                        validateBackup: (@Sendable (UUID) throws -> Void)? = nil,
                         onProgress: (@Sendable (Int, Int) async -> Void)? = nil) async -> Result {
         var result = Result()
         for (index, deletion) in deletions.enumerated() {
             do {
                 try Task.checkCancellation()
-                try await removeApproved(deletion, exclusiveRename: exclusiveRename, pinnedCard: pinnedCard)
+                try await removeApproved(deletion, exclusiveRename: exclusiveRename, pinnedCard: pinnedCard,
+                                         validateBackup: validateBackup ?? pinnedCard?.validateBackup)
                 await journal.transition(file: deletion.fileID, to: .wiped, in: sessionID)
                 result.filesDeleted += 1
                 await onProgress?(index + 1, deletions.count)
@@ -52,7 +54,8 @@ struct Wiper {
     /// descriptor AFTER the rename, rather than to a stale pre-rename inode.
     private static func removeApproved(_ deletion: WipeGate.PlannedDeletion,
                                        exclusiveRename: @escaping ExclusiveRename,
-                                       pinnedCard: PinnedCard?) async throws {
+                                       pinnedCard: PinnedCard?,
+                                       validateBackup: (@Sendable (UUID) throws -> Void)?) async throws {
         let (parent, name) = try openParent(root: deletion.cardRoot, relative: deletion.relativePath,
                                             pinnedRoot: pinnedCard?.root, device: pinnedCard?.device)
         defer { close(parent) }
@@ -94,10 +97,8 @@ struct Wiper {
                 }
             }
             try Task.checkCancellation()
-            if let pinnedCard {
-                try await ChunkedIO.blocking { try pinnedCard.validateBackup(deletion.fileID) }
-                try pinnedCard.validate()
-            }
+            if let validateBackup { try await ChunkedIO.blocking { try validateBackup(deletion.fileID) } }
+            try pinnedCard?.validate()
             var after = stat()
             guard fstat(fd, &after) == 0, matchesMetadata(after, deletion.expected),
                   pinnedCard == nil || after.st_nlink == 1,

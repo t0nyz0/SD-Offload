@@ -7,7 +7,7 @@ import OffloadCore
 struct LibraryWindow: View {
     @Environment(AppState.self) private var app
     @State private var model: LibraryModel?
-    @State private var viewerIndex: Int?
+    @State private var viewerPhotoKey: String?
 
     var body: some View {
         LibraryFrame {
@@ -46,6 +46,9 @@ struct LibraryWindow: View {
             model?.setNASAvailable(app.nasGlance.healthy)
         }
         .onDisappear { app.setLibraryVisible(false) }
+        .onReceive(app.libraryFileCommits) { commit in
+            model?.libraryFileCommitted(path: commit.path, size: commit.size)
+        }
         .onChange(of: app.cardMountPath) { _, newValue in
             model?.update(nasRootPath: app.settings.config.nasRootPath,
                           cardRootPath: newValue,
@@ -68,7 +71,7 @@ struct LibraryWindow: View {
             model?.setNASAvailable(healthy)
         }
         .onReceive(NotificationCenter.default.publisher(for: .offloadLibraryMigrationStarted)) { _ in
-            viewerIndex = nil
+            viewerPhotoKey = nil
             model = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: .offloadLibraryMigrated)) { _ in
@@ -177,13 +180,13 @@ struct LibraryWindow: View {
                 }
             }
             .background(DS.Palette.ink)
-            .accessibilityHidden(viewerIndex != nil)
+            .accessibilityHidden(viewerPhotoKey != nil)
             // Overlay the viewer on the DETAIL pane only, so the sidebar stays
             // visible and its toggle works (collapse for a near-full view, expand
             // to switch sources) instead of the viewer covering the whole window.
             .overlay {
-                if viewerIndex != nil {
-                    ImageViewer(items: viewerPhotos(model), index: $viewerIndex, model: model)
+                if viewerPhotoKey != nil {
+                    ImageViewer(items: viewerPhotos(model), index: viewerIndex(in: model), model: model)
                 }
             }
         }
@@ -191,9 +194,9 @@ struct LibraryWindow: View {
             if !LibraryClipboard.copy(copyItems(model)) { NSSound.beep() }
         })
         .toolbar {
-            if viewerIndex != nil {
+            if viewerPhotoKey != nil {
                 ToolbarItem(placement: .navigation) {
-                    Button { viewerIndex = nil } label: {
+                    Button { viewerPhotoKey = nil } label: {
                         Label("Back to Library", systemImage: "chevron.left")
                             .labelStyle(.titleAndIcon)
                     }
@@ -202,7 +205,7 @@ struct LibraryWindow: View {
             }
         }
         .onChange(of: model.source) { _, source in
-            viewerIndex = nil   // switching source closes the viewer
+            viewerPhotoKey = nil   // switching source closes the viewer
             if source == .nas { model.setNASAvailable(app.nasGlance.healthy) }
         }
         .alert("Library changes need attention", isPresented: Binding(
@@ -223,9 +226,8 @@ struct LibraryWindow: View {
     }
 
     private func copyItems(_ model: LibraryModel) -> [DisplayItem] {
-        if let viewerIndex {
-            let photos = viewerPhotos(model)
-            return photos.indices.contains(viewerIndex) ? [photos[viewerIndex]] : []
+        if let viewerPhotoKey {
+            return viewerPhotos(model).first { LibraryModel.groupKey($0.id) == viewerPhotoKey }.map { [$0] } ?? []
         }
         guard model.source == .nas || model.source == .card else { return [] }
         return model.selectedItems
@@ -234,8 +236,17 @@ struct LibraryWindow: View {
     private func viewerPhotos(_ model: LibraryModel) -> [DisplayItem] {
         model.source == .favorites ? model.favoriteItems : model.photoItems
     }
+    private func viewerIndex(in model: LibraryModel) -> Binding<Int?> {
+        Binding(get: {
+            viewerPhotos(model).firstIndex { LibraryModel.groupKey($0.id) == viewerPhotoKey }
+        }, set: { index in
+            let photos = viewerPhotos(model)
+            viewerPhotoKey = index.flatMap { photos.indices.contains($0) ? LibraryModel.groupKey(photos[$0].id) : nil }
+        })
+    }
+
     private func openInViewer(_ item: DisplayItem, _ model: LibraryModel) {
-        viewerIndex = viewerPhotos(model).firstIndex { $0.id == item.id }
+        viewerPhotoKey = LibraryModel.groupKey(item.id)
     }
 }
 

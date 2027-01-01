@@ -27,10 +27,13 @@ public enum LibraryTrash {
         // Network filesystem calls must not occupy the UI or cooperative pool.
         do {
             return try await ChunkedIO.blocking {
-                perform(targets, archiveRoot: archiveRoot,
-                        deletionStore: DestinationDeletionStore(file: Paths.destinationDeletionsFile)) { url in
-                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-                }
+                performRecordingRecovery(targets, archiveRoot: archiveRoot,
+                        deletionStore: DestinationDeletionStore(file: Paths.destinationDeletionsFile),
+                        nativeTrash: { url in
+                    var moved: NSURL?
+                    try FileManager.default.trashItem(at: url, resultingItemURL: &moved)
+                    return moved as URL?
+                })
             }
         } catch {
             var result = Result()
@@ -46,6 +49,15 @@ public enum LibraryTrash {
     static func perform(_ targets: Set<URL>, archiveRoot: URL,
                         deletionStore: DestinationDeletionStore? = nil,
                         nativeTrash: (URL) throws -> Void) -> Result {
+        performRecordingRecovery(targets, archiveRoot: archiveRoot, deletionStore: deletionStore, nativeTrash: { url -> URL? in
+            try nativeTrash(url)
+            return nil
+        })
+    }
+
+    static func performRecordingRecovery(_ targets: Set<URL>, archiveRoot: URL,
+                                         deletionStore: DestinationDeletionStore?,
+                        nativeTrash: (URL) throws -> URL?) -> Result {
         let fm = FileManager.default
         let root = archiveRoot.resolvingSymlinksInPath().standardizedFileURL
         let recovery = folder(under: root)
@@ -79,8 +91,11 @@ public enum LibraryTrash {
                 deletionIntent = try deletionStore?.begin(url: original, root: root, size: Int64(info.st_size))
                 do {
                     if let unavailableTrash { throw unavailableTrash }
-                    try nativeTrash(original)
+                    let moved = try nativeTrash(original)
                     result.removed.insert(original)
+                    if let deletionIntent, let moved {
+                        try? deletionStore?.complete(deletionIntent, movedTo: moved, original: info)
+                    }
                 } catch {
                     let nativeError = describe(error)
                     let native = error as NSError
@@ -127,6 +142,9 @@ public enum LibraryTrash {
                         result.removed.insert(original)
                         result.recovered.insert(original)
                         result.recoveryFolder = recovery
+                        if let deletionIntent {
+                            try? deletionStore?.complete(deletionIntent, movedTo: destination, original: info)
+                        }
                     } catch {
                         result.failures.append(Failure(url: original,
                             detail: "macOS Trash: \(nativeError). Deleted Photos: \(describe(error))"))

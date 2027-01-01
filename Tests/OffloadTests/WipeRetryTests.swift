@@ -496,14 +496,11 @@ final class WipeRetryTests: XCTestCase {
         let added = f.card.appendingPathComponent("DCIM/unplanned.JPG")
         try Data("new photo".utf8).write(to: added)
         let (controller, runner) = try await countdown(f, events: events)
-        await controller.controlWipeCountdown(sessionID: f.record.id, action: .request)
-        XCTAssertEqual(events.phases.last, .awaitingWipeNowConfirmation)
+        XCTAssertEqual(events.phases.last, .wipeCountdown)
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.source.path))
-        // Neither the ordinary ask-policy consent nor repeated requests can bypass this prompt.
         await runner.confirmWipe()
-        await runner.requestWipeNow()
         XCTAssertNil(events.completion)
-        await controller.controlWipeCountdown(sessionID: f.record.id, action: .confirm)
+        await controller.confirmWipeNow(sessionID: f.record.id)
         await runner.confirmWipeNow()
         await fulfillment(of: [events.finished], timeout: 3)
         XCTAssertEqual(events.completion?.wipeReport?.filesDeleted, 1)
@@ -515,38 +512,20 @@ final class WipeRetryTests: XCTestCase {
         try assertNoTransfer(f, events: events)
     }
 
-    func testWipeNowPausesCountdownAndKeepWaitingResumes() async throws {
-        let f = try await fixture(), events = Events()
-        let (_, runner) = try await countdown(f, events: events, seconds: 1)
-        await runner.requestWipeNow()
-        try await Task.sleep(for: .milliseconds(1200))
-        XCTAssertNil(events.completion)
-        XCTAssertEqual(events.phases.last, .awaitingWipeNowConfirmation)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: f.source.path))
-        await runner.resumeWipeCountdown()
-        await runner.resumeWipeCountdown()
-        XCTAssertEqual(events.phases.last, .wipeCountdown)
-        await fulfillment(of: [events.finished], timeout: 3)
-        XCTAssertEqual(events.completion?.wipeReport?.filesDeleted, 1)
-    }
-
-    func testCancelWipeDuringConfirmationCannotBeUndoneByLateConfirm() async throws {
+    func testCancelWipeDuringCountdownCannotBeUndoneByLateConfirm() async throws {
         let f = try await fixture(), events = Events()
         let (_, runner) = try await countdown(f, events: events)
-        await runner.requestWipeNow()
         await runner.cancelWipe()
         await runner.confirmWipeNow()
-        await runner.resumeWipeCountdown()
         await fulfillment(of: [events.finished], timeout: 3)
         XCTAssertEqual(events.completion?.wipeReport?.ran, false)
         XCTAssertFalse(events.phases.contains(.wiping))
         XCTAssertEqual(try Data(contentsOf: f.source), Data("verified photo bytes".utf8))
     }
 
-    func testCancelSessionDuringConfirmationCannotBeUndoneByLateConfirm() async throws {
+    func testCancelSessionDuringCountdownCannotBeUndoneByLateConfirm() async throws {
         let f = try await fixture(), events = Events()
         let (_, runner) = try await countdown(f, events: events)
-        await runner.requestWipeNow()
         await runner.cancel()
         await runner.confirmWipeNow()
         await fulfillment(of: [events.finished], timeout: 3)
@@ -554,16 +533,11 @@ final class WipeRetryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.source.path))
     }
 
-    func testStaleSessionRequestsAndUnpromptedConfirmationAreIgnored() async throws {
+    func testStaleSessionCannotConfirmWipeNow() async throws {
         let f = try await fixture(), events = Events()
         let (controller, runner) = try await countdown(f, events: events)
-        await runner.confirmWipeNow()
-        await controller.controlWipeCountdown(sessionID: UUID(), action: .request)
+        await controller.confirmWipeNow(sessionID: UUID())
         XCTAssertEqual(events.phases.last, .wipeCountdown)
-        await runner.requestWipeNow()
-        await controller.controlWipeCountdown(sessionID: UUID(), action: .confirm)
-        await controller.controlWipeCountdown(sessionID: UUID(), action: .resume)
-        XCTAssertEqual(events.phases.last, .awaitingWipeNowConfirmation)
         XCTAssertNil(events.completion)
         await runner.cancelWipe()
         await fulfillment(of: [events.finished], timeout: 3)
@@ -593,7 +567,6 @@ final class WipeRetryTests: XCTestCase {
             f.config.secondaryDestPath = secondary.path
         }
         let (_, runner) = try await countdown(f, events: events)
-        await runner.requestWipeNow()
         switch damage {
         case "missing": try FileManager.default.removeItem(at: f.backup)
         case "corrupt": try Data("corrupt backup bytes".utf8).write(to: f.backup)
@@ -611,16 +584,15 @@ final class WipeRetryTests: XCTestCase {
         try assertNoTransfer(f, events: events)
     }
 
-    func testCardRemovalDuringConfirmationRejectsConfirmationUntilReinserted() async throws {
+    func testCardRemovalDuringCountdownRejectsConfirmationUntilReinserted() async throws {
         let f = try await fixture(), events = Events()
         let (_, runner) = try await countdown(f, events: events)
-        await runner.requestWipeNow()
         await runner.cardGone()
         await runner.confirmWipeNow()
         XCTAssertNil(events.completion)
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.source.path))
         await runner.cardReturned()
-        XCTAssertEqual(events.phases.last, .awaitingWipeNowConfirmation)
+        XCTAssertEqual(events.phases.last, .wipeCountdown)
         await runner.confirmWipeNow()
         await fulfillment(of: [events.finished], timeout: 3)
         XCTAssertEqual(events.completion?.wipeReport?.filesDeleted, 1)
@@ -635,8 +607,7 @@ final class WipeRetryTests: XCTestCase {
             if events.phases.contains(.awaitingWipeConsent) { break }
             try await Task.sleep(for: .milliseconds(5))
         }
-        await controller.controlWipeCountdown(sessionID: f.record.id, action: .request)
-        await controller.controlWipeCountdown(sessionID: f.record.id, action: .confirm)
+        await controller.confirmWipeNow(sessionID: f.record.id)
         XCTAssertEqual(events.phases.last, .awaitingWipeConsent)
         XCTAssertNil(events.completion)
         if let runner = await controller.runner { await runner.cancelWipe() }
@@ -649,7 +620,6 @@ final class WipeRetryTests: XCTestCase {
         _ = try await countdown(f, events: events, seconds: 1)
         await fulfillment(of: [events.finished], timeout: 3)
         XCTAssertEqual(events.completion?.wipeReport?.filesDeleted, 1)
-        XCTAssertFalse(events.phases.contains(.awaitingWipeNowConfirmation))
     }
 
 }

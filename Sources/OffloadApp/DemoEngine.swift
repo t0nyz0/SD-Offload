@@ -11,7 +11,6 @@ final class DemoEngine: EngineControlling, @unchecked Sendable {
     private var scriptTask: Task<Void, Never>?
     private var paused = false
     private var sessionID: UUID?
-    private var wipeConfirmationPending = false
     private var wipeNowConfirmed = false
     private var wipeCancelled = false
     private var countingDown = false
@@ -135,10 +134,7 @@ final class DemoEngine: EngineControlling, @unchecked Sendable {
                 if Task.isCancelled || wipeCancelled { countingDown = false; return }
                 if wipeNowConfirmed { break }
                 try? await Task.sleep(for: .milliseconds(100))
-                if !wipeConfirmationPending { ticks += 1 }
-            }
-            while wipeConfirmationPending && !Task.isCancelled && !wipeCancelled {
-                try? await Task.sleep(for: .milliseconds(100))
+                ticks += 1
             }
             if Task.isCancelled || wipeCancelled { countingDown = false; return }
             if wipeNowConfirmed { break }
@@ -179,17 +175,9 @@ final class DemoEngine: EngineControlling, @unchecked Sendable {
     func cancel() { scriptTask?.cancel(); emit(.phase(.cancelled)) }
     func confirmWipe() {}
     func cancelWipe() { wipeCancelled = true; emit(.phase(.done)) }
-    func requestWipeNow(sessionID: UUID) {
-        guard self.sessionID == sessionID, countingDown, !wipeCancelled, !wipeNowConfirmed else { return }
-        wipeConfirmationPending = true; emit(.phase(.awaitingWipeNowConfirmation))
-    }
     func confirmWipeNow(sessionID: UUID) {
-        guard self.sessionID == sessionID, wipeConfirmationPending, !wipeCancelled else { return }
-        wipeNowConfirmed = true; wipeConfirmationPending = false
-    }
-    func resumeWipeCountdown(sessionID: UUID) {
-        guard self.sessionID == sessionID, wipeConfirmationPending, !wipeCancelled else { return }
-        wipeConfirmationPending = false; emit(.phase(.wipeCountdown))
+        guard self.sessionID == sessionID, countingDown, !wipeCancelled, !wipeNowConfirmed else { return }
+        wipeNowConfirmed = true
     }
     func eject() {}
     func retry() {}

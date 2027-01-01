@@ -391,8 +391,12 @@ final class LibraryModel {
 
     // MARK: - Culling (ratings + flags)
 
-    func rating(for item: DisplayItem) -> Int { ratings[item.primary.id] ?? 0 }
-    func flag(for item: DisplayItem) -> PhotoFlag? { flags[item.primary.id] }
+    func rating(for item: DisplayItem) -> Int {
+        ratings[item.primary.id] ?? item.all.lazy.compactMap { self.ratings[$0.id] }.first ?? 0
+    }
+    func flag(for item: DisplayItem) -> PhotoFlag? {
+        flags[item.primary.id] ?? item.all.lazy.compactMap { self.flags[$0.id] }.first
+    }
 
     /// Set a star rating (0 clears). If the active filter would now hide it, the grid
     /// re-filters. Applies to the current selection if the item is part of it.
@@ -651,6 +655,8 @@ final class LibraryModel {
 
     /// Grid items with RAW+JPEG pairs collapsed. Folders first, then photos.
     private func rebuildDisplayed() {
+        let selectedGroups = Set(selection.map(Self.groupKey))
+        let anchorGroup = anchorID.map(Self.groupKey)
         var folders: [DisplayItem] = []
         var media: [LibraryEntry] = []
         for e in displayedEntries {
@@ -660,17 +666,22 @@ final class LibraryModel {
         folderItems = folders
         photoItems = photos
         displayedItems = folders + photos
+        if !selectedGroups.isEmpty {
+            selection = Set(photos.filter { selectedGroups.contains(Self.groupKey($0.id)) }.map(\.id))
+        }
+        if let anchorGroup {
+            anchorID = photos.first { Self.groupKey($0.id) == anchorGroup }?.id
+        }
     }
 
     private func applyCullFilter(_ items: [DisplayItem]) -> [DisplayItem] {
         guard minRating > 0 || flagFilter != .all else { return items }
         return items.filter { item in
-            let p = item.primary.id
-            if minRating > 0, (ratings[p] ?? 0) < minRating { return false }
+            if minRating > 0, rating(for: item) < minRating { return false }
             switch flagFilter {
             case .all: return true
-            case .picks: return flags[p] == .pick
-            case .unrejected: return flags[p] != .reject
+            case .picks: return flag(for: item) == .pick
+            case .unrejected: return flag(for: item) != .reject
             }
         }
     }
@@ -682,7 +693,7 @@ final class LibraryModel {
         case .dateNewest: return items.sorted { $0.primary.modified > $1.primary.modified }
         case .dateOldest: return items.sorted { $0.primary.modified < $1.primary.modified }
         case .sizeDesc:   return items.sorted { $0.primary.size > $1.primary.size }
-        case .ratingDesc: return items.sorted { (ratings[$0.primary.id] ?? 0) > (ratings[$1.primary.id] ?? 0) }
+        case .ratingDesc: return items.sorted { rating(for: $0) > rating(for: $1) }
         }
     }
 
@@ -871,8 +882,8 @@ final class LibraryModel {
             deleteError = "Couldn't delete \(n) file\(n == 1 ? "" : "s"). Those originals are still in place.\n\n\(first.url.lastPathComponent): \(first.detail)"
         }
         if source == .favorites { loadFavorites() }
-        else if isSearching { runSearch() } else { loadEntries() }
-        if let root = rootURL { startCount(root); refreshVolumeStats(root) }
+        else if isSearching { runSearch() }
+        if let root = rootURL { refreshVolumeStats(root) }
     }
 
     func openDeletedPhotos() async {
@@ -1318,7 +1329,7 @@ final class LibraryModel {
         guard currentDir != nil else { return }
         guard source != .nas || mounted else { return }
         if source == .card, cardHomePending, let path = cardRootPath { openCardRoot(path); return }
-        loadEntries()
+        loadEntries(preservingSelection: true)
     }
 
     @ObservationIgnored private var lastFocusReload = Date.distantPast
@@ -1330,16 +1341,53 @@ final class LibraryModel {
         reloadCurrentFolder()
     }
 
-    private func loadEntries() {
+    @ObservationIgnored private var pendingCommits: [String: Int64] = [:]
+    @ObservationIgnored private var commitTask: Task<Void, Never>?
+
+    func libraryFileCommitted(path: String, size: Int64) {
+        guard source == .nas, mounted,
+              (path as NSString).deletingLastPathComponent == currentDir?.path else { return }
+        pendingCommits[path] = size
+        scheduleCommitMerge()
+    }
+
+    private func scheduleCommitMerge() {
+        guard !pendingCommits.isEmpty, commitTask == nil else { return }
+        commitTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(175))
+            guard let self else { return }
+            let folder = self.currentDir?.path
+            let batch = self.pendingCommits.filter { ($0.key as NSString).deletingLastPathComponent == folder }
+            self.pendingCommits.removeAll()
+            let browser = self.browser
+            let files = await BackgroundWork.run { browser.committedEntries(batch) }
+            self.commitTask = nil
+            if self.source == .nas, self.currentDir?.path == folder {
+                if self.loading || self.deleting {
+                    self.pendingCommits.merge(batch) { latest, _ in latest }
+                } else {
+                    let known = Set(self.entries.map(\.id))
+                    let added = files.filter { !known.contains($0.id) }
+                    if !added.isEmpty {
+                        self.entries.append(contentsOf: added)
+                        self.loadTagOverlays(for: added)
+                    }
+                }
+            }
+            self.scheduleCommitMerge()
+        }
+    }
+
+    private func loadEntries(preservingSelection: Bool = false) {
         browseTask?.cancel()
         browseEpoch += 1
         let epoch = browseEpoch
-        clearSelection()
+        if !preservingSelection { clearSelection() }
         guard let dir = currentDir else { entries = []; loading = false; folderLoad = nil; return }
         loading = true
         folderLoad = FolderLoad(stage: .listing)
         loadError = nil
-        entries = []
+        if !preservingSelection { entries = [] }
         let browseDirectory = self.browseDirectory
         browseTask = Task { [weak self] in
             let updates = AsyncStream<FolderBrowseUpdate>(bufferingPolicy: .bufferingNewest(1)) { continuation in
