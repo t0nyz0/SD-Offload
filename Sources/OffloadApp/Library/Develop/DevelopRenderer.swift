@@ -176,6 +176,7 @@ struct DevelopSource: Sendable {
 actor DevelopRenderer {
     static let preview = DevelopRenderer()
     static let export = DevelopRenderer()
+    static let thumbnails = DevelopRenderer()
 
     private let outputSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private lazy var context = CIContext(options: [
@@ -184,6 +185,18 @@ actor DevelopRenderer {
         .outputColorSpace: outputSpace,
         .cacheIntermediates: false,
     ])
+
+    func smallVersion(_ source: CGImage) throws -> CGImage {
+        try Task.checkCancellation()
+        let factor = min(1, 160 / Double(max(source.width, source.height)))
+        let input = CIImage(cgImage: source, options: [.colorSpace: source.colorSpace ?? outputSpace])
+        let reduced = input.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+        guard let bitmap = context.createCGImage(reduced, from: reduced.extent.integral,
+                                                  format: .RGBA8, colorSpace: outputSpace) else {
+            throw DevelopError.renderFailed
+        }
+        return bitmap
+    }
 
     func render(_ source: CGImage, recipe: DevelopRecipe) throws -> CGImage {
         try Task.checkCancellation()

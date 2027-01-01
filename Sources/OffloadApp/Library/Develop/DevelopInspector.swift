@@ -21,6 +21,11 @@ final class InspectorAdjustments {
         let asset: DevelopAsset?
     }
 
+    private struct PresetStep {
+        let originalLook: DevelopRecipe
+        let appliedLook: DevelopRecipe
+    }
+
     enum Operation { case saving, choosingFolder, exporting }
     private let store: DevelopStore
     @ObservationIgnored private var drafts: [LibraryEntry: SuspendedDraft] = [:]
@@ -52,6 +57,7 @@ final class InspectorAdjustments {
     private(set) var error: String?
     private(set) var exported: URL?
     private(set) var status: String?
+    private var presetStep: PresetStep?
     var draft = DevelopRecipe()
     var showBefore = false
 
@@ -128,6 +134,7 @@ final class InspectorAdjustments {
         exportTask = nil
         entry = nil
         loading = false
+        presetStep = nil
     }
 
     func schedule(_ input: RenderInput?) {
@@ -204,7 +211,31 @@ final class InspectorAdjustments {
         return DevelopFrame(result.0, histogram: result.1)
     }
 
+    var canUndoPreset: Bool {
+        canAdjust && presetStep?.appliedLook == draft.unframed
+    }
+
+    func apply(_ preset: DevelopPreset) {
+        guard canAdjust else { return }
+        let original = draft.unframed
+        if original != preset.look {
+            presetStep = PresetStep(originalLook: original, appliedLook: preset.look)
+            draft = preset.apply(to: draft)
+        }
+        showBefore = false
+        error = nil
+    }
+
+    func undoPreset() {
+        guard canUndoPreset, let presetStep else { return }
+        draft = presetStep.originalLook.framedLike(draft)
+        self.presetStep = nil
+        showBefore = false
+        error = nil
+    }
+
     func discard() {
+        presetStep = nil
         draft = savedRecipe
         showBefore = false
         error = nil
@@ -212,12 +243,14 @@ final class InspectorAdjustments {
     }
 
     func reset() {
+        presetStep = nil
         draft = DevelopRecipe()
         showBefore = false
         error = nil
     }
 
     func restore(_ version: DevelopVersion) {
+        presetStep = nil
         draft = version.recipe
         showBefore = false
         error = nil
@@ -329,7 +362,10 @@ struct DevelopInspector: View {
     @Bindable var adjustments: InspectorAdjustments
     let entry: LibraryEntry
     let variants: [LibraryEntry]
+    let thumbnailSource: CGImage?
+    let importActive: Bool
     let onVariant: (LibraryEntry) -> Void
+    @AppStorage("offload.viewer.showPresets") private var showPresets = true
 
     private var available: Bool { adjustments.entry == entry && adjustments.canAdjust }
 
@@ -358,6 +394,10 @@ struct DevelopInspector: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .disabled(!available)
+            DevelopPresetStrip(adjustments: adjustments, entry: entry, thumbnailSource: thumbnailSource,
+                               importActive: importActive, expanded: $showPresets)
+                .disabled(!available)
+            Divider()
             DevelopAdjustmentControls(draft: $adjustments.draft)
                 .disabled(!available)
             HStack {

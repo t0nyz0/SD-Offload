@@ -17,7 +17,7 @@
   <img alt="swift" src="https://img.shields.io/badge/Swift-6-orange">
   <img alt="deps" src="https://img.shields.io/badge/dependencies-zero-brightgreen">
   <img alt="ai" src="https://img.shields.io/badge/AI-optional-blue">
-  <img alt="tests" src="https://img.shields.io/badge/tests-215%20passing-brightgreen">
+  <img alt="tests" src="https://img.shields.io/badge/tests-329%20passing-brightgreen">
 </p>
 
 <p align="center">
@@ -62,7 +62,11 @@ flowchart LR
    original card-read hash — true end-to-end integrity.
 3. **Wipe gate.** Each source is exclusively claimed and checked again (identity, metadata, and SHA-256) before deletion; changed files are restored and erasure stops. Interrupted claims can be restored on retry. Before erasure, reread the entire NAS batch and any configured second copy
    and compare SHA-256 hashes again. Missing or changed destinations block erasure; the gate also
-   checks source identity and NAS health.
+   checks source identity and NAS health. A recoverable in-app deletion can still verify
+   through **Deleted Photos**. In eligible sessions, **Clear Card Anyway…** lists files
+   missing from the card at transfer time or from the NAS after verification. The app
+   rechecks the original card and remaining required copies before clearing. Any listed
+   NAS file with no other copy will be lost if you clear its original.
 4. **Automatic staging cleanup.** By default, each file leaves local staging after the NAS
    and any required second copy have verified against the card-read SHA-256 and the NAS
    checkpoint has been durably saved. Seven- and thirty-day retention are also available.
@@ -99,6 +103,7 @@ one being offloaded.
 | End-to-end integrity | NAS copy hashed (uncached) against the original card-read hash before anything is deleted |
 | Smart dedup | A photo already on the NAS (proven by hash) is skipped, not re-uploaded; same-name-different-content gets a ` (2)` suffix — nothing is ever silently overwritten |
 | All-or-nothing automatic wipe | Strict gate + cancellable countdown, confirmed **Wipe Now** shortcut, empty-DCIM prune, auto-eject; one unverifiable file blocks automatic erasure |
+| Clear Card Anyway | An explicit confirmation for eligible missing-file cases. The prompt lists what is missing and the app rechecks card identity and remaining required copies |
 | Crash / yank / outage resilience | Journaled per-file state resumes interrupted work; an unavailable NAS is retried and the transfer continues when the expected share returns |
 
 **Library & viewer**
@@ -111,7 +116,10 @@ one being offloaded.
 | Folder collage cards | Date folders render as a photo collage of what's inside, captioned "Saturday, July 4th, 2026" |
 | Fast thumbnails | Embedded-preview extraction (KBs over SMB, not whole RAWs), memory + disk cache, bounded concurrency |
 | In-app viewer | Opens in the app (no Preview), honors portrait orientation, offers non-destructive rotate/zoom/pan, arrow-key paging, explanatory hover labels, and pairs RAW+JPEG as one photo |
-| Info inspector | Camera, lens, full exposure, dimensions/megapixels, GPS, and content tags — packed into one panel |
+| Photo inspector | sRGB histogram, exposure and color controls, and expandable camera, lens, exposure, dimensions, GPS and tags |
+| Presets and photo adjustments | Preview 12 original looks on the selected image, refine the sliders, compare Before and After, undo a preset, and explicitly save the recipe |
+| JPEG export | Export a new sRGB JPEG from an edited JPEG or a RAW supported by macOS. Originals stay intact. GPS and camera-specific tags are omitted |
+| Live import view | Newly committed photos appear as they finish in the open date folder |
 | Culling workflow | Rate 0–5, mark Pick or Reject, filter the grid, auto-advance in the viewer, and delete rejected photos when ready |
 | Finder access | Visible Show in Finder for selected files and viewer photos; Open Folder in Finder for the current folder |
 | Copy to Finder | Select photos and press ⌘C or right-click Copy, then paste into Desktop or any Finder folder; Copy with RAW includes paired originals |
@@ -137,7 +145,7 @@ one being offloaded.
   dedup means it picks up exactly the frames that aren't safe yet — no duplicates, no re-copying.
 - **Review transfer results.** History lists each filename, destination, recorded outcome,
   and source hash. Historical verification does not claim that a file still exists today.
-- **RAW + JPEG shooters.** A paired shot shows as one tile; the JPEG opens instantly for review, the
+- **RAW + JPEG shooters.** A paired shot shows as one tile; the JPEG opens for review, the
   RAW rides along and deletes with it.
 - **Finding that photo months later.** Search saved AI descriptions and tags, filenames, or the
   people and pets you've named.
@@ -151,11 +159,19 @@ per-photo EXIF under each frame:
 
 ![Library — content search, tags, and per-photo EXIF](docs/screenshots/library.png)
 
+Open a photo and choose **Presets** in the inspector to preview a look. **Clean** resets tone
+and color while keeping your crop and rotation. **Save Adjustments** keeps the current recipe
+for that photo. **Export JPEG…** writes a separate file.
+
+![Photo inspector with the Sunlit preset selected and the RGB histogram above the adjustments](docs/screenshots/presets.png)
+
+The screenshot uses the CC0 Ricoh GR III dune-path photo. [Sample license and source](https://github.com/tellodaniel/revelraw-sample-raw-files)
+
 ## Install
 
-**Download the app** — grab the latest `.dmg` from
-[**Releases**](https://github.com/t0nyz0/SD-Offload/releases), open it, and drag
-**SD Offload.app** to `/Applications`. A `.zip` is published there too if you prefer it.
+Download the DMG from [the latest release](https://github.com/t0nyz0/SD-Offload/releases/latest),
+open it, and drag **SD Offload.app** to `/Applications`. Finish any active transfer and quit SD Offload before replacing an existing copy. The release also includes a ZIP and
+`SHA256SUMS.txt` for both downloads.
 
 It's ad-hoc signed (not yet notarized — see [Status](#status)), so macOS quarantines a
 downloaded copy. Clear it once and launch:
@@ -325,7 +341,7 @@ ad-hoc signed, and not notarized.
 | Detection & mounts | DiskArbitration (card), NetFS + statfs ghost-mount guard (NAS) |
 | Imaging & AI | ImageIO (thumbnails, EXIF, RAW), Vision (local faces/pets), optional Codex / Claude Code CLI or Anthropic API (photo identification) |
 | App | AppKit status item and popover, SwiftUI windows, Swift Charts sparkline, `SMAppService` login item |
-| Tests | 215 passing automated tests (plus opt-in live CLI and SMB deletion tests) + ten full wipe-path integration harness modes |
+| Tests | 329 native test passes in the 1.7.35 release run, plus disposable exFAT and live SMB checks |
 
 ## Status
 

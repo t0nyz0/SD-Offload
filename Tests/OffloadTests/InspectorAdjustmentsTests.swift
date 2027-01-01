@@ -68,6 +68,43 @@ final class InspectorAdjustmentsTests: XCTestCase {
     }
 
     @MainActor
+    func testPresetUndoPreservesFramingAndSavedLookReopensAsNumbers() async throws {
+        let (root, first, second) = try fixture()
+        let store = DevelopStore(root: root.appendingPathComponent("recipes"))
+        let session = InspectorAdjustments(store: store)
+        await session.select(first)
+        let preset = try XCTUnwrap(DevelopPreset.all.first { $0.id == "copper" })
+        let next = try XCTUnwrap(DevelopPreset.all.first { $0.id == "coastal" })
+        session.draft = DevelopRecipe(exposure: 0.4, temperature: 0.18, quarterTurns: 1, crop: .wide)
+        let custom = session.draft
+        session.apply(preset)
+        session.apply(preset)
+        XCTAssertEqual(session.draft, preset.apply(to: custom))
+        session.draft.crop = .square
+        session.undoPreset()
+        XCTAssertEqual(session.draft, custom.framedLike(session.draft))
+        XCTAssertFalse(session.canUndoPreset)
+        session.apply(preset)
+        session.apply(next)
+        XCTAssertEqual(session.draft, next.apply(to: custom.framedLike(session.draft)))
+        session.draft.temperature = 0.12
+        XCTAssertFalse(session.canUndoPreset)
+        let saved = session.draft
+        await session.save()
+
+        await session.select(second)
+        XCTAssertEqual(session.draft, DevelopRecipe())
+        let reopened = InspectorAdjustments(store: store)
+        await reopened.select(first)
+        XCTAssertEqual(reopened.draft, saved)
+        XCTAssertFalse(reopened.canUndoPreset)
+        reopened.reset()
+        XCTAssertEqual(reopened.draft, DevelopRecipe())
+        reopened.discard()
+        XCTAssertEqual(reopened.draft, saved)
+    }
+
+    @MainActor
     func testPreviewQueueKeepsCurrentPhotoAndSettlesToLastSliderValue() async throws {
         let (root, first, second) = try fixture()
         let session = InspectorAdjustments(store: DevelopStore(root: root.appendingPathComponent("recipes")))

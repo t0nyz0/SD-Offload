@@ -14,7 +14,7 @@ struct ImageViewer: View {
     var model: LibraryModel
     var importActive = false
     var adjustments: InspectorAdjustments
-    @State private var meta: PhotoMeta?
+    var seed: ViewerPhotoSeed? = nil
     @State private var histogramPreview: HistogramPreview?
     @State private var rawVariantID: String?
     // Persisted + on by default, so the inspector stays open across photos and
@@ -88,7 +88,8 @@ struct ImageViewer: View {
                                 videoPreview(item)
                             } else {
                                 ZoomableImage(url: entry.url, mtime: entry.modified,
-                                              quarterTurns: manualRotation, adjusted: draftFrame?.display) { image in
+                                              quarterTurns: manualRotation, adjusted: draftFrame?.display,
+                                              seed: seed?.entry == entry ? seed?.image : nil) { image in
                                     guard let current, visibleEntry(current) == entry,
                                           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
                                     histogramPreview = HistogramPreview(url: entry.url, mtime: entry.modified, image: cg)
@@ -105,8 +106,8 @@ struct ImageViewer: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                         if showInfo {
-                            InfoPanel(item: item, entry: entry, meta: meta, histogramImage: histogramImage(for: entry),
-                                      adjustedHistogram: draftFrame?.histogram, model: model,
+                            InfoPanel(item: item, entry: entry, histogramImage: histogramImage(for: entry),
+                                      adjustedHistogram: draftFrame?.histogram, model: model, importActive: importActive,
                                       adjustments: editable == nil ? nil : adjustments) { entry in
                                 rawVariantID = entry.id
                             }
@@ -150,7 +151,6 @@ struct ImageViewer: View {
                 videoPlayer.pause()
                 videoPlayer.replaceCurrentItem(with: nil)
                 videoError = nil
-                meta = nil
                 if isVideo {
                     videoLoading = true
                     let asset = AVURLAsset(url: item.primary.url)
@@ -169,9 +169,6 @@ struct ImageViewer: View {
                     videoLoading = false
                 } else {
                     videoLoading = false
-                    let loaded = await PhotoMetaCache.shared.meta(url: entry.url, mtime: entry.modified)
-                    guard !Task.isCancelled else { return }
-                    meta = loaded
                 }
             }
             .onDisappear {
@@ -469,6 +466,12 @@ private struct CullLabelStyle: LabelStyle {
     }
 }
 
+/// The already-painted grid bitmap, valid only for this exact library entry.
+struct ViewerPhotoSeed {
+    let entry: LibraryEntry
+    let image: NSImage
+}
+
 /// A tiny LRU of already-decoded full-resolution images, keyed by url + mtime.
 /// Culling a shoot with arrow keys used to re-fetch every JPEG from SMB and then
 /// re-decode it on the main thread on first draw — now the previous/next stay
@@ -520,15 +523,43 @@ private struct ZoomableImage: View {
     let mtime: Date
     let quarterTurns: Int
     let adjusted: NSImage?
+    let seed: NSImage?
     let onDecoded: (NSImage) -> Void
-    @State private var image: NSImage?
-    @State private var failed = false
+    @State private var loaded: LoadedImage?
+    @State private var failedID: LoadID?
+
+    init(url: URL, mtime: Date, quarterTurns: Int, adjusted: NSImage?, seed: NSImage?,
+         onDecoded: @escaping (NSImage) -> Void) {
+        self.url = url
+        self.mtime = mtime
+        self.quarterTurns = quarterTurns
+        self.adjusted = adjusted
+        self.seed = seed
+        self.onDecoded = onDecoded
+        if let cached = FullImageCache.shared.get(url: url, mtime: mtime, rotation: quarterTurns) {
+            _loaded = State(initialValue: LoadedImage(id: LoadID(url: url, mtime: mtime, rotation: quarterTurns),
+                                                     image: cached))
+        }
+    }
+
+    private var loadID: LoadID { LoadID(url: url, mtime: mtime, rotation: quarterTurns) }
 
     var body: some View {
         ZStack {
-            if let displayed = adjusted ?? image {
+            let full = loaded?.id == loadID ? loaded?.image : nil
+            let quickLook = quarterTurns == 0 ? seed : nil
+            if let displayed = adjusted ?? full ?? quickLook {
                 ZoomPanSurface(image: displayed, preserveMagnification: true)
-            } else if failed {
+                    .overlay(alignment: .bottomTrailing) {
+                        if adjusted == nil, full == nil, failedID == loadID {
+                            Text("Full-quality image unavailable")
+                                .font(.system(size: 11))
+                                .padding(6)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5))
+                                .padding(10)
+                        }
+                    }
+            } else if failedID == loadID {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 28))
                     Text("Couldn't load this image").font(.system(size: 13))
@@ -539,7 +570,7 @@ private struct ZoomableImage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: LoadID(url: url, mtime: mtime, rotation: quarterTurns)) { await load() }
+        .task(id: loadID) { await load() }
     }
 
     private struct LoadID: Hashable {
@@ -548,16 +579,22 @@ private struct ZoomableImage: View {
         let rotation: Int
     }
 
+    private struct LoadedImage {
+        let id: LoadID
+        let image: NSImage
+    }
+
     private static let decodeLimiter = ThumbLimiter(limit: 1)
 
     private func load() async {
         guard !Task.isCancelled else { return }
         if let cached = FullImageCache.shared.get(url: url, mtime: mtime, rotation: quarterTurns) {
-            image = cached; failed = false
+            loaded = LoadedImage(id: loadID, image: cached)
+            failedID = nil
             onDecoded(cached)
             return
         }
-        failed = false
+        failedID = nil
         let u = url
         let rotation = quarterTurns
         let base = FullImageCache.shared.get(url: url, mtime: mtime)
@@ -582,7 +619,7 @@ private struct ZoomableImage: View {
         }
         guard !Task.isCancelled else { return }
         if let loaded {
-            image = loaded.0
+            self.loaded = LoadedImage(id: loadID, image: loaded.0)
             onDecoded(loaded.0)
             if let decodedBase = loaded.1 {
                 FullImageCache.shared.put(url: url, mtime: mtime, image: decodedBase)
@@ -591,7 +628,7 @@ private struct ZoomableImage: View {
             }
             FullImageCache.shared.put(url: url, mtime: mtime, rotation: rotation, image: loaded.0)
         } else {
-            failed = true
+            failedID = loadID
         }
     }
 
@@ -789,19 +826,27 @@ private final class PannableImageView: NSImageView {
 struct InfoPanel: View {
     let item: DisplayItem
     let entry: LibraryEntry
-    let meta: PhotoMeta?
     let histogramImage: CGImage?
     let adjustedHistogram: RGBHistogram?
     let model: LibraryModel
+    let importActive: Bool
     let adjustments: InspectorAdjustments?
     let onVariant: (LibraryEntry) -> Void
     @State private var metadataExpanded = false
+    @State private var metadataResult: MetadataResult?
     @State private var detections: [Detection] = []
     @State private var reloadToken = 0
     @State private var ai: PhotoIdentifier.Identification?
     @State private var identifying = false
     @State private var aiError: String?
     @State private var runToken = UUID()   // guards a slow identify against a photo switch
+
+    private struct MetadataResult {
+        let entry: LibraryEntry
+        let value: PhotoMeta
+    }
+
+    private var meta: PhotoMeta? { metadataResult?.entry == entry ? metadataResult?.value : nil }
 
     private func kindLabel(_ e: LibraryEntry) -> String {
         switch e.kind {
@@ -851,7 +896,7 @@ struct InfoPanel: View {
                     if let adjustments {
                         DevelopInspector(adjustments: adjustments, entry: entry,
                                          variants: item.isRawJpegPair ? [item.primary, item.raw].compactMap { $0 } : [],
-                                         onVariant: onVariant)
+                                         thumbnailSource: histogramImage, importActive: importActive, onVariant: onVariant)
                         Divider()
                         DisclosureGroup("Photo Info", isExpanded: $metadataExpanded) {
                             metadata.padding(.top, 8)
@@ -874,8 +919,17 @@ struct InfoPanel: View {
         .frame(maxHeight: .infinity)
         .background(.ultraThinMaterial)
         .foregroundStyle(.white)
-        .task(id: "\(entry.id)#\(reloadToken)") {
-            detections = await model.detections(for: entry.id)
+        .task(id: metadataExpanded || adjustments == nil ? entry : nil) {
+            guard metadataExpanded || adjustments == nil, case .media(let kind) = entry.kind, kind != .video else { return }
+            let result = await PhotoMetaCache.shared.meta(url: entry.url, mtime: entry.modified)
+            guard !Task.isCancelled else { return }
+            metadataResult = MetadataResult(entry: entry, value: result)
+        }
+        .task(id: metadataExpanded || adjustments == nil ? "\(entry.id)#\(reloadToken)" : nil) {
+            guard metadataExpanded || adjustments == nil else { return }
+            let result = await model.detections(for: entry.id)
+            guard !Task.isCancelled else { return }
+            detections = result
         }
     }
 

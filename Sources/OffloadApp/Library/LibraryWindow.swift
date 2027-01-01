@@ -8,6 +8,7 @@ struct LibraryWindow: View {
     @Environment(AppState.self) private var app
     @State private var model: LibraryModel?
     @State private var viewerPhotoKey: String?
+    @State private var viewerSeed: ViewerPhotoSeed?
     @State private var adjustments = InspectorAdjustments()
 
     var body: some View {
@@ -165,7 +166,7 @@ struct LibraryWindow: View {
                 }
                 if model.source == .favorites {
                     Divider()
-                    FavoritesTimeline(model: model, openViewer: { openInViewer($0, model) })
+                    FavoritesTimeline(model: model, openViewer: { openInViewer($0) })
                 } else if model.source == .faces {
                     Divider()
                     FacesGallery(model: model)
@@ -177,7 +178,7 @@ struct LibraryWindow: View {
                         SuggestionChips(model: model)
                     }
                     Divider()
-                    LibraryGrid(model: model, openViewer: { openInViewer($0, model) })
+                    LibraryGrid(model: model, openViewer: { openInViewer($0, seed: $1) })
                         .disabled(viewerPhotoKey != nil)
                 }
             }
@@ -190,7 +191,7 @@ struct LibraryWindow: View {
                 if viewerPhotoKey != nil {
                     ImageViewer(items: viewerPhotos(model), index: viewerIndex(in: model), model: model,
                                 importActive: app.session.map { [.scanning, .transferring, .verifyingDestination, .wiping]
-                                    .contains($0.phase) } ?? false, adjustments: adjustments)
+                                    .contains($0.phase) } ?? false, adjustments: adjustments, seed: viewerSeed)
                 }
             }
         }
@@ -206,6 +207,11 @@ struct LibraryWindow: View {
                     }
                     .help("Back to Library (Esc)")
                 }
+            }
+        }
+        .onChange(of: viewerPhotoKey) { _, _ in
+            if let viewerSeed, viewerPhotoKey != LibraryModel.groupKey(viewerSeed.entry.id) {
+                self.viewerSeed = nil
             }
         }
         .onChange(of: model.source) { _, source in
@@ -249,7 +255,8 @@ struct LibraryWindow: View {
         })
     }
 
-    private func openInViewer(_ item: DisplayItem, _ model: LibraryModel) {
+    private func openInViewer(_ item: DisplayItem, seed: ViewerPhotoSeed? = nil) {
+        viewerSeed = seed
         viewerPhotoKey = LibraryModel.groupKey(item.id)
     }
 }
@@ -713,7 +720,7 @@ private struct SuggestionChips: View {
 
 private struct LibraryGrid: View {
     let model: LibraryModel
-    let openViewer: (DisplayItem) -> Void
+    let openViewer: (DisplayItem, ViewerPhotoSeed?) -> Void
     @State private var pendingDelete: DisplayItem?
     @State private var pendingScope: DeleteScope = .all
     @State private var bulkConfirm = false
@@ -933,7 +940,7 @@ private struct LibraryGrid: View {
                 }
             }
             Divider()
-            Button("Open") { openViewer(item) }
+            Button("Open") { open(item) }
             Button("Open in Preview") { LibraryWorkspace.open(item.primary.url) }
             if let rawURL = item.rawCompanion?.url {
                 Button("Open RAW") { LibraryWorkspace.open(rawURL) }
@@ -1007,8 +1014,14 @@ private struct LibraryGrid: View {
     }
 
     private func open(_ item: DisplayItem) {
-        if item.isFolder { model.enter(item.primary) }
-        else { openViewer(item) }
+        if item.isFolder {
+            model.enter(item.primary)
+            return
+        }
+        let entry = item.primary
+        let thumbnail = ThumbnailLoader.shared.cached(url: entry.url, size: entry.size, mtime: entry.modified,
+                                                        side: thumbSide, isLocal: model.source == .card)
+        openViewer(item, thumbnail.map { ViewerPhotoSeed(entry: entry, image: $0) })
     }
 }
 

@@ -5,6 +5,19 @@ the app version lives in `VERSION`, the build number is the git commit count.
 
 ## [Unreleased]
 
+## [1.7.35] — 2026-12-31
+
+### Added
+- Edit JPEG and natively supported camera RAW files in the existing photo inspector. Compare Before and After, use 12 original presets, refine tone and color or framing, and save reversible adjustment recipes. Export a separate sRGB JPEG while preserving the source.
+- Show an sRGB RGB histogram with sampled shadow and highlight clipping in the photo inspector.
+- Show photos in the open date folder as files are fully committed during offload.
+- Offer **Clear Card Anyway…** for eligible missing source files or missing previously verified NAS files. Recheck the card and backups before acting on explicit confirmation.
+
+### Changed
+- Open the clicked photo with its cached thumbnail while full quality loads. Keep the slider, histogram, and inspector geometry stable during editing.
+- Use a single confirmation for **Wipe Now** and for the separate missing-file clear path.
+- Honor intentional in-app deletions during an active import when the recoverable copy verifies. Keep automatic erasure blocked for unverified copies, corruption, wrong cards, and failed required backups.
+
 ## [1.7.30] — 2026-12-03
 
 ### Changed
