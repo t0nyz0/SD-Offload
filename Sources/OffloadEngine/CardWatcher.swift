@@ -59,6 +59,9 @@ public final class CardWatcher: @unchecked Sendable {
     /// bsdName → volumeUUID, for disappear lookup after the description is gone.
     /// Guarded by daQueue.
     private var probes = CardProbeState()
+    // A local app update can leave the card that is already mounted alone.
+    // The opt-in applies to its startup mount, until it leaves or the user rescans.
+    private var deferredStartupMount: CardMountSnapshot?
 
     /// Debounce for the DescriptionChanged path-nil branch. An exFAT/FSKit volume
     /// can momentarily drop kDADiskDescriptionVolumePathKey and get it back (a
@@ -129,6 +132,9 @@ public final class CardWatcher: @unchecked Sendable {
     public func start() {
         guard daSession == nil, let session = DASessionCreate(kCFAllocatorDefault) else { return }
         daSession = session
+        if let device = ProcessInfo.processInfo.environment["OFFLOAD_DEFER_MOUNTED_DEVICE"] {
+            deferredStartupMount = Self.mountedVolumes()[device]
+        }
         DASessionSetDispatchQueue(session, daQueue)
         let ctx = Unmanaged.passUnretained(self).toOpaque()
 
@@ -192,6 +198,7 @@ public final class CardWatcher: @unchecked Sendable {
             guard let self, let session = self.daSession else { return }
             self.pendingUnmounts.values.forEach { $0.cancel() }
             self.pendingUnmounts.removeAll()
+            self.deferredStartupMount = nil
             self.probes.reset()                     // forget dedup so every mount re-emits
             self.absentPolls.removeAll()
             for bsdName in Self.mountedVolumes().keys {
@@ -215,6 +222,7 @@ public final class CardWatcher: @unchecked Sendable {
 
     private func diskDisappeared(_ disk: DADisk) {
         guard let bsdName = DADiskGetBSDName(disk).map({ String(cString: $0) }) else { return }
+        if deferredStartupMount?.device == bsdName { deferredStartupMount = nil }
         pendingUnmounts.removeValue(forKey: bsdName)?.cancel()   // real removal supersedes a pending flap
         absentPolls.removeValue(forKey: bsdName)
         onRemoved(bsdName)
@@ -230,6 +238,9 @@ public final class CardWatcher: @unchecked Sendable {
     private func reconcile() {
         guard let session = daSession else { return }
         let mounted = Self.mountedVolumes()
+        if let deferredStartupMount, mounted[deferredStartupMount.device] != deferredStartupMount {
+            self.deferredStartupMount = nil
+        }
         // Reconcile BOTH directions: a missed insertion must be discovered even
         // when we currently know about no cards at all.
         for bsdName in probes.devices where mounted[bsdName] == nil {
@@ -305,6 +316,7 @@ public final class CardWatcher: @unchecked Sendable {
             return
         }
 
+        if deferredStartupMount == mountedVolume { return }
         let pathURL = URL(fileURLWithPath: mountedVolume.path, isDirectory: true)
         let name = desc[kDADiskDescriptionVolumeNameKey] as? String ?? "Untitled"
         let removable = (desc[kDADiskDescriptionMediaRemovableKey] as? Bool) ?? false

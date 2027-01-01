@@ -1,180 +1,133 @@
 import SwiftUI
-import ImageIO
+import OffloadEngine
 
-/// Per-channel tone distribution (256 bins each), for the viewer's histogram.
+/// Distribution of a sampled sRGB rendition of the displayed image.
 struct RGBHistogram: Sendable {
-    var r: [Int]
-    var g: [Int]
-    var b: [Int]
-    var luma: [Int]        // Rec.709 luminance, for the exposure read
-    /// Scaling reference — the tallest bin ignoring the pure-black/white spikes,
-    /// so clipped shadows/highlights don't flatten the rest of the curve.
-    var peak: Int
-    var lumaPeak: Int      // same, for the luminance overlay
+    let r: [Int]
+    let g: [Int]
+    let b: [Int]
+    let luma: [Int]
+    let count: Int
+    let shadowChannels: Int
+    let highlightChannels: Int
+    let peak: Int
+    let lumaPeak: Int
 
-    var analysis: ExposureAnalysis { ExposureAnalysis(luma: luma) }
+    func percentage(_ pixels: Int) -> Double { Double(pixels) / Double(count) * 100 }
 }
 
-/// A rough, honest read of the tone distribution — a guide, not a verdict.
-struct ExposureAnalysis: Sendable {
-    enum Kind: Sendable { case balanced, dark, bright, flat }
-    let kind: Kind
-    let meanPct: Int
-    let shadowClipPct: Double
-    let highlightClipPct: Double
-
-    init(luma: [Int]) {
-        let total = max(1, luma.reduce(0, +))
-        var sum = 0.0
-        for i in 0..<256 { sum += Double(i) * Double(luma[i]) }
-        let mean = sum / Double(total) / 255.0                 // 0…1
-        meanPct = Int((mean * 100).rounded())
-        shadowClipPct = Double(luma[0]) / Double(total) * 100
-        highlightClipPct = Double(luma[255]) / Double(total) * 100
-        func percentile(_ q: Double) -> Int {
-            let target = Double(total) * q
-            var cum = 0
-            for i in 0..<256 { cum += luma[i]; if Double(cum) >= target { return i } }
-            return 255
-        }
-        let spread = Double(percentile(0.95) - percentile(0.05)) / 255.0
-        if mean < 0.26 { kind = .dark }
-        else if mean > 0.76 { kind = .bright }
-        else if spread < 0.20 { kind = .flat }
-        else { kind = .balanced }
-    }
-
-    var headline: String {
-        switch kind {
-        case .balanced: "Well exposed"
-        case .dark: "Underexposed"
-        case .bright: "Overexposed"
-        case .flat: "Low contrast"
-        }
-    }
-    var detail: String {
-        var parts = ["avg \(meanPct)%"]
-        if highlightClipPct >= 1 { parts.append("\(Int(highlightClipPct.rounded()))% highlights clipped") }
-        if shadowClipPct >= 2 { parts.append("\(Int(shadowClipPct.rounded()))% shadows crushed") }
-        if parts.count == 1 && kind == .balanced { parts.append("clean") }
-        return parts.joined(separator: " · ")
-    }
-    var tint: Color {
-        let clipping = highlightClipPct >= 1 || shadowClipPct >= 2
-        switch kind {
-        case .balanced: return clipping ? .orange : DS.safe
-        case .dark, .bright: return .orange
-        case .flat: return .yellow
-        }
-    }
-}
-
+/// Reuse the viewer's decoded CGImage. This never opens the original a second time.
 enum HistogramComputer {
-    /// Compute a histogram from a small decode of the image. Uses the embedded
-    /// preview when present (cheap over SMB) — plenty for a tone distribution.
-    static func compute(url: URL, maxPixel: Int = 320) -> RGBHistogram? {
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-        ]
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
-        let w = cg.width, h = cg.height
-        guard w > 0, h > 0 else { return nil }
-
-        let bytesPerRow = w * 4
-        let cs = CGColorSpaceCreateDeviceRGB()
-        // Let CGContext own the buffer (valid while ctx lives); read it via ctx.data.
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
-                                  bytesPerRow: bytesPerRow, space: cs,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let base = ctx.data else { return nil }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let data = base.bindMemory(to: UInt8.self, capacity: bytesPerRow * h)
+    static func compute(image: CGImage) -> RGBHistogram? {
+        let scale = min(1, 320.0 / Double(max(image.width, image.height)))
+        let w = max(1, Int(Double(image.width) * scale))
+        let h = max(1, Int(Double(image.height) * scale))
+        let bitmap = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: colorSpace, bitmapInfo: bitmap), let base = context.data else { return nil }
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let pixels = base.bindMemory(to: UInt8.self, capacity: w * h * 4)
 
         var r = [Int](repeating: 0, count: 256)
-        var g = [Int](repeating: 0, count: 256)
-        var b = [Int](repeating: 0, count: 256)
-        var luma = [Int](repeating: 0, count: 256)
-        let pixelCount = w * h
-        let step = max(1, pixelCount / 60_000)   // sample to bound work; plenty for a curve
-        var p = 0
-        while p < pixelCount {
-            let o = p * 4
-            let R = Int(data[o]), G = Int(data[o + 1]), B = Int(data[o + 2])
-            r[R] += 1; g[G] += 1; b[B] += 1
-            luma[min(255, (R * 54 + G * 183 + B * 19) >> 8)] += 1   // ≈ Rec.709 (0.2126/0.7152/0.0722)
-            p += step
+        var g = r, b = r, luma = r
+        var samples = 0
+        var shadowChannels = 0
+        var highlightChannels = 0
+        for offset in stride(from: 0, to: w * h * 4, by: 4) {
+            let alpha = Int(pixels[offset + 3])
+            guard alpha > 0 else { continue }
+            let red = unpremultiplied(pixels[offset], alpha)
+            let green = unpremultiplied(pixels[offset + 1], alpha)
+            let blue = unpremultiplied(pixels[offset + 2], alpha)
+            r[red] += 1
+            g[green] += 1
+            b[blue] += 1
+            luma[(2126 * red + 7152 * green + 722 * blue + 5000) / 10000] += 1
+            samples += 1
+            if min(red, green, blue) == 0 { shadowChannels += 1 }
+            if max(red, green, blue) == 255 { highlightChannels += 1 }
         }
-        var peak = 1
-        var lumaPeak = 1
-        for i in 1...254 { peak = max(peak, r[i], g[i], b[i]); lumaPeak = max(lumaPeak, luma[i]) }   // ignore clip spikes at 0/255
-        return RGBHistogram(r: r, g: g, b: b, luma: luma, peak: peak, lumaPeak: lumaPeak)
+        guard samples > 0 else { return nil }
+        let peak = max(1, r[1...254].max() ?? 0, g[1...254].max() ?? 0, b[1...254].max() ?? 0)
+        let lumaPeak = max(1, luma[1...254].max() ?? 0)
+        return RGBHistogram(r: r, g: g, b: b, luma: luma, count: samples, shadowChannels: shadowChannels,
+                            highlightChannels: highlightChannels, peak: peak, lumaPeak: lumaPeak)
+    }
+
+    private static func unpremultiplied(_ color: UInt8, _ alpha: Int) -> Int {
+        min(255, (Int(color) * 255 + alpha / 2) / alpha)
     }
 }
 
-/// A compact histogram: additive RGB channels (overlaps read toward white, the
-/// familiar photo-editor look), a luminance outline for overall tone, tone-zone
-/// gridlines, a mean-tone marker, and bright edge warnings when highlights or
-/// shadows clip. Loads off-main and redraws when the photo changes.
 struct HistogramView: View {
-    let url: URL
-    @State private var hist: RGBHistogram?
+    let image: CGImage?
+    @State private var histogram: RGBHistogram?
+    @State private var renderedID: ObjectIdentifier?
+
+    var body: some View {
+        HistogramChart(histogram: renderedID == imageID ? histogram : nil, loading: renderedID != imageID || image == nil)
+            .task(id: imageID) {
+                guard let image else { return }
+                let result = await BackgroundWork.run { HistogramComputer.compute(image: image) }
+                guard !Task.isCancelled else { return }
+                histogram = result
+                renderedID = ObjectIdentifier(image)
+            }
+    }
+
+    private var imageID: ObjectIdentifier? { image.map(ObjectIdentifier.init) }
+}
+
+struct HistogramChart: View {
+    let histogram: RGBHistogram?
+    var loading = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("HISTOGRAM")
-                .font(.system(size: 9, weight: .semibold))
-                .tracking(0.5)
-                .foregroundStyle(.white.opacity(0.4))
+            HStack {
+                Text("Histogram").font(.system(size: 11, weight: .semibold))
+                Spacer()
+                Text("sRGB preview").font(.system(size: 10)).foregroundStyle(.secondary)
+            }
             Canvas { context, size in
-                guard let h = hist, size.width > 1, size.height > 1 else { return }
                 Self.drawGrid(context, size)
+                guard let h = histogram else { return }
                 var add = context
                 add.blendMode = .plusLighter
                 Self.fill(add, size, h.r, .red, h.peak)
                 Self.fill(add, size, h.g, .green, h.peak)
                 Self.fill(add, size, h.b, .blue, h.peak)
                 Self.strokeLuma(context, size, h.luma, h.lumaPeak)
-                Self.drawMeanMarker(context, size, h.analysis.meanPct)
-                Self.drawClipping(context, size, h.analysis)
             }
-            .frame(height: 92)
-            .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.08), lineWidth: 1))
-            .redacted(reason: hist == nil ? .placeholder : [])
-            if let a = hist?.analysis { readout(a) }
-        }
-        .task(id: url) {
-            hist = await Task.detached(priority: .utility) { HistogramComputer.compute(url: url) }.value
+            .frame(height: 96)
+            .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.12), lineWidth: 1))
+            .overlay {
+                if histogram == nil {
+                    Text(loading ? "Waiting for preview…" : "Histogram unavailable")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+            if let h = histogram {
+                HStack {
+                    endpoint("Shadows", symbol: "arrow.left.to.line", percent: h.percentage(h.shadowChannels), tint: .cyan)
+                    Spacer(minLength: 6)
+                    endpoint("Highlights", symbol: "arrow.right.to.line", percent: h.percentage(h.highlightChannels), tint: .orange)
+                }
+                .help("Percentage of sampled preview pixels with at least one channel at 0 or 255.")
+            }
         }
     }
 
-    @ViewBuilder private func readout(_ a: ExposureAnalysis) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Circle().fill(a.tint).frame(width: 7, height: 7)
-                Text(a.headline).font(.system(size: 12, weight: .semibold))
-                Spacer(minLength: 0)
-                Text("avg \(a.meanPct)%").font(.system(size: 10.5))
-                    .foregroundStyle(.secondary).monospacedDigit()
-            }
-            HStack(spacing: 12) {
-                clipStat("sun.max.fill", "Highlights", a.highlightClipPct, warn: a.highlightClipPct >= 1, color: .orange)
-                clipStat("moon.fill", "Shadows", a.shadowClipPct, warn: a.shadowClipPct >= 2, color: .cyan)
-                Spacer(minLength: 0)
-            }
-        }
-        .help("Tone distribution across the frame. A spike at the far right/left means clipped highlights/shadows — detail lost there.")
-    }
-
-    private func clipStat(_ symbol: String, _ label: String, _ pct: Double, warn: Bool, color: Color) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: symbol).font(.system(size: 8))
-            Text("\(label) \(Int(pct.rounded()))%").font(.system(size: 10)).monospacedDigit()
-        }
-        .foregroundStyle(warn ? color : .white.opacity(0.32))
+    private func endpoint(_ label: String, symbol: String, percent: Double, tint: Color) -> some View {
+        Label {
+            Text(label + " " + percent.formatted(.number.precision(.fractionLength(1))) + "%")
+                .monospacedDigit()
+        } icon: { Image(systemName: symbol).foregroundStyle(percent >= 0.5 ? tint : Color.secondary) }
+        .font(.system(size: 10))
+        .foregroundStyle(.secondary)
     }
 
     // MARK: - Canvas layers
@@ -218,26 +171,4 @@ struct HistogramView: View {
         ctx.stroke(path, with: .color(.white.opacity(0.7)), lineWidth: 1)
     }
 
-    /// A dashed vertical line at the mean tone — the frame's centre of exposure.
-    private static func drawMeanMarker(_ ctx: GraphicsContext, _ size: CGSize, _ meanPct: Int) {
-        let x = CGFloat(meanPct) / 100 * size.width
-        var line = Path()
-        line.move(to: CGPoint(x: x, y: 0))
-        line.addLine(to: CGPoint(x: x, y: size.height))
-        ctx.stroke(line, with: .color(.white.opacity(0.3)), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
-    }
-
-    /// Bright warning bars at the very edges, scaled to how much is clipped, so blown
-    /// highlights and crushed shadows are obvious at a glance.
-    private static func drawClipping(_ ctx: GraphicsContext, _ size: CGSize, _ a: ExposureAnalysis) {
-        func bar(right: Bool, pct: Double, color: Color) {
-            guard pct >= 0.5 else { return }
-            let intensity = min(1, pct / 12)
-            let w = 2 + 4 * intensity
-            let rect = Path(CGRect(x: right ? size.width - w : 0, y: 0, width: w, height: size.height))
-            ctx.fill(rect, with: .color(color.opacity(0.4 + 0.45 * intensity)))
-        }
-        bar(right: true, pct: a.highlightClipPct, color: .orange)
-        bar(right: false, pct: a.shadowClipPct, color: .cyan)
-    }
-}
+ }

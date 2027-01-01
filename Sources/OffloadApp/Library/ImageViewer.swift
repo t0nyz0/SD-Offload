@@ -13,6 +13,7 @@ struct ImageViewer: View {
     @Binding var index: Int?
     var model: LibraryModel
     @State private var meta: PhotoMeta?
+    @State private var histogramPreview: HistogramPreview?
     // Persisted + on by default, so the inspector stays open across photos and
     // launches until you close it.
     @AppStorage("offload.viewer.showInfo") private var showInfo = true
@@ -26,6 +27,17 @@ struct ImageViewer: View {
     @State private var videoLoading = false
     @State private var videoError: String?
     @FocusState private var viewerFocused: Bool
+
+    private struct HistogramPreview {
+        let url: URL
+        let mtime: Date
+        let image: CGImage
+    }
+
+    private func histogramImage(for entry: LibraryEntry) -> CGImage? {
+        guard histogramPreview?.url == entry.url, histogramPreview?.mtime == entry.modified else { return nil }
+        return histogramPreview?.image
+    }
 
     private var isVideo: Bool {
         guard let current else { return false }
@@ -56,8 +68,13 @@ struct ImageViewer: View {
                                 videoPreview(item)
                             } else {
                                 ZoomableImage(url: item.primary.url, mtime: item.primary.modified,
-                                              quarterTurns: manualRotation)
-                                    .id(item.id)
+                                              quarterTurns: manualRotation) { image in
+                                    guard current?.primary.id == item.primary.id,
+                                          histogramImage(for: item.primary) == nil,
+                                          let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+                                    histogramPreview = HistogramPreview(url: item.primary.url, mtime: item.primary.modified, image: cg)
+                                }
+                                .id(item.id)
                             }
                             HStack {
                                 navButton("chevron.left", enabled: i > 0) { step(-1) }
@@ -69,7 +86,7 @@ struct ImageViewer: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                         if showInfo {
-                            InfoPanel(item: item, meta: meta, model: model)
+                            InfoPanel(item: item, meta: meta, histogramImage: histogramImage(for: item.primary), model: model)
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
@@ -108,7 +125,9 @@ struct ImageViewer: View {
                     videoLoading = false
                 } else {
                     videoLoading = false
-                    meta = await PhotoMetaCache.shared.meta(url: item.primary.url, mtime: item.primary.modified)
+                    let loaded = await PhotoMetaCache.shared.meta(url: item.primary.url, mtime: item.primary.modified)
+                    guard !Task.isCancelled else { return }
+                    meta = loaded
                 }
             }
             .onDisappear {
@@ -436,6 +455,7 @@ private struct ZoomableImage: View {
     let url: URL
     let mtime: Date
     let quarterTurns: Int
+    let onDecoded: (NSImage) -> Void
     @State private var image: NSImage?
     @State private var failed = false
 
@@ -454,16 +474,17 @@ private struct ZoomableImage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: LoadID(url: url, rotation: quarterTurns)) { await load() }
+        .task(id: LoadID(url: url, mtime: mtime, rotation: quarterTurns)) { await load() }
     }
 
-    private struct LoadID: Hashable { let url: URL; let rotation: Int }
+    private struct LoadID: Hashable { let url: URL; let mtime: Date; let rotation: Int }
 
     private static let decodeLimiter = ThumbLimiter(limit: 1)
 
     private func load() async {
         if let cached = FullImageCache.shared.get(url: url, mtime: mtime, rotation: quarterTurns) {
             image = cached; failed = false
+            onDecoded(cached)
             return
         }
         image = nil; failed = false
@@ -492,6 +513,7 @@ private struct ZoomableImage: View {
         guard !Task.isCancelled else { return }
         if let loaded {
             image = loaded.0
+            onDecoded(loaded.0)
             if let decodedBase = loaded.1 {
                 FullImageCache.shared.put(url: url, mtime: mtime, image: decodedBase)
             } else if rotation == 0 {
@@ -694,6 +716,7 @@ private final class PannableImageView: NSImageView {
 private struct InfoPanel: View {
     let item: DisplayItem
     let meta: PhotoMeta?
+    let histogramImage: CGImage?
     let model: LibraryModel
     @State private var detections: [Detection] = []
     @State private var reloadToken = 0
@@ -796,7 +819,11 @@ private struct InfoPanel: View {
                     }
                 }
                 Spacer(minLength: DS.Space.s)
-                HistogramView(url: item.primary.url)
+                if case .media(.video) = item.primary.kind {
+                    EmptyView()
+                } else {
+                    HistogramView(image: histogramImage)
+                }
             }
             .padding(DS.Space.l)
             .frame(width: 260, alignment: .leading)
