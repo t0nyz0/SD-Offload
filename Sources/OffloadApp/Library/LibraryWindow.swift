@@ -8,6 +8,7 @@ struct LibraryWindow: View {
     @Environment(AppState.self) private var app
     @State private var model: LibraryModel?
     @State private var viewerPhotoKey: String?
+    @State private var developModeActive = false
 
     var body: some View {
         LibraryFrame {
@@ -118,6 +119,7 @@ struct LibraryWindow: View {
                     }
                 }
             }
+            .disabled(developModeActive)
             .navigationSplitViewColumnWidth(min: 180, ideal: 200)
             .safeAreaInset(edge: .bottom) {
                 // A card inserted while this window is open isn't always picked up
@@ -144,6 +146,7 @@ struct LibraryWindow: View {
         } detail: {
             VStack(spacing: 0) {
                 LibraryHeader(model: model)
+                    .disabled(developModeActive)
                 if model.deleting {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -177,6 +180,7 @@ struct LibraryWindow: View {
                     }
                     Divider()
                     LibraryGrid(model: model, openViewer: { openInViewer($0, model) })
+                        .disabled(viewerPhotoKey != nil)
                 }
             }
             .background(DS.Palette.ink)
@@ -186,7 +190,11 @@ struct LibraryWindow: View {
             // to switch sources) instead of the viewer covering the whole window.
             .overlay {
                 if viewerPhotoKey != nil {
-                    ImageViewer(items: viewerPhotos(model), index: viewerIndex(in: model), model: model)
+                    ImageViewer(items: viewerPhotos(model), index: viewerIndex(in: model), model: model,
+                                importActive: app.session.map { [.scanning, .transferring, .verifyingDestination, .wiping]
+                                    .contains($0.phase) } ?? false) {
+                        developModeActive = $0
+                    }
                 }
             }
         }
@@ -201,6 +209,7 @@ struct LibraryWindow: View {
                             .labelStyle(.titleAndIcon)
                     }
                     .help("Back to Library (Esc)")
+                    .disabled(developModeActive)
                 }
             }
         }

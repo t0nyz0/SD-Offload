@@ -12,8 +12,12 @@ struct ImageViewer: View {
     let items: [DisplayItem]
     @Binding var index: Int?
     var model: LibraryModel
+    var importActive = false
+    var onDevelopModeChanged: (Bool) -> Void = { _ in }
     @State private var meta: PhotoMeta?
     @State private var histogramPreview: HistogramPreview?
+    @State private var developingEntry: LibraryEntry?
+    @State private var developedRevision = UUID()
     // Persisted + on by default, so the inspector stays open across photos and
     // launches until you close it.
     @AppStorage("offload.viewer.showInfo") private var showInfo = true
@@ -51,6 +55,10 @@ struct ImageViewer: View {
     }
     private var canDelete: Bool { model.source == .nas }
 
+    private func canDevelop(_ entry: LibraryEntry) -> Bool {
+        (model.source == .nas || model.source == .favorites) && DevelopSource.supports(entry.url)
+    }
+
     var body: some View {
         if let i = index, let item = current {
             ZStack(alignment: .top) {
@@ -68,9 +76,9 @@ struct ImageViewer: View {
                                 videoPreview(item)
                             } else {
                                 ZoomableImage(url: item.primary.url, mtime: item.primary.modified,
-                                              quarterTurns: manualRotation) { image in
-                                    guard current?.primary.id == item.primary.id,
-                                          histogramImage(for: item.primary) == nil,
+                                              quarterTurns: manualRotation, canDevelop: canDevelop(item.primary),
+                                              developedRevision: developedRevision) { image in
+                                    guard current?.primary == item.primary,
                                           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
                                     histogramPreview = HistogramPreview(url: item.primary.url, mtime: item.primary.modified, image: cg)
                                 }
@@ -99,7 +107,24 @@ struct ImageViewer: View {
             .focusEffectDisabled()
             .focused($viewerFocused)
             .onAppear { viewerFocused = true }
-            .background(shortcuts)
+            .background { if developingEntry == nil { shortcuts } }
+            .allowsHitTesting(developingEntry == nil)
+            .accessibilityHidden(developingEntry != nil)
+            .overlay {
+                if let developingEntry {
+                    DevelopWorkspace(entry: developingEntry, importActive: importActive, openJPEG: item.photo.map { companion in
+                        { self.developingEntry = companion }
+                    }) { saved in
+                        self.developingEntry = nil
+                        if saved {
+                            histogramPreview = nil
+                            developedRevision = UUID()
+                        }
+                        viewerFocused = true
+                    }
+                    .id(developingEntry.id)
+                }
+            }
             .transition(.opacity)
             .task(id: item.id) {
                 manualRotation = 0
@@ -130,7 +155,9 @@ struct ImageViewer: View {
                     meta = loaded
                 }
             }
+            .onChange(of: developingEntry != nil) { _, active in onDevelopModeChanged(active) }
             .onDisappear {
+                onDevelopModeChanged(false)
                 videoPlayer.pause()
                 videoPlayer.replaceCurrentItem(with: nil)
             }
@@ -204,6 +231,22 @@ struct ImageViewer: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer()
+                if canDevelop(item.primary) {
+                    if let raw = item.rawCompanion {
+                        Menu {
+                            Button("Develop JPEG") { developingEntry = item.primary }
+                            Button("Develop RAW") { developingEntry = raw }
+                        } label: {
+                            Label("Develop", systemImage: "slider.horizontal.3")
+                        }
+                        .labelStyle(.titleAndIcon)
+                    } else {
+                        Button { developingEntry = item.primary } label: {
+                            Label("Develop", systemImage: "slider.horizontal.3")
+                        }
+                        .labelStyle(.titleAndIcon)
+                    }
+                }
                 Button {
                     if !LibraryClipboard.copy([item]) { NSSound.beep() }
                 } label: {
@@ -455,6 +498,8 @@ private struct ZoomableImage: View {
     let url: URL
     let mtime: Date
     let quarterTurns: Int
+    let canDevelop: Bool
+    let developedRevision: UUID
     let onDecoded: (NSImage) -> Void
     @State private var image: NSImage?
     @State private var failed = false
@@ -462,7 +507,7 @@ private struct ZoomableImage: View {
     var body: some View {
         ZStack {
             if let image {
-                ZoomPanSurface(image: image)
+                ZoomPanSurface(image: image, preserveMagnification: canDevelop && quarterTurns == 0)
             } else if failed {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 28))
@@ -474,14 +519,36 @@ private struct ZoomableImage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: LoadID(url: url, mtime: mtime, rotation: quarterTurns)) { await load() }
+        .task(id: LoadID(url: url, mtime: mtime, rotation: quarterTurns, developedRevision: developedRevision)) { await load() }
     }
 
-    private struct LoadID: Hashable { let url: URL; let mtime: Date; let rotation: Int }
+    private struct LoadID: Hashable {
+        let url: URL
+        let mtime: Date
+        let rotation: Int
+        let developedRevision: UUID
+    }
 
     private static let decodeLimiter = ThumbLimiter(limit: 1)
 
     private func load() async {
+        if canDevelop, await DevelopStore.shared.mayHaveRecipe(for: url) {
+            do {
+                if let adjusted = try await adjustedPreview() {
+                    guard !Task.isCancelled else { return }
+                    image = adjusted
+                    failed = false
+                    onDecoded(adjusted)
+                    return
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                // The source remains available to browse. Develop displays the
+                // detailed local recipe error and keeps the stored bytes intact.
+            }
+        }
+        guard !Task.isCancelled else { return }
         if let cached = FullImageCache.shared.get(url: url, mtime: mtime, rotation: quarterTurns) {
             image = cached; failed = false
             onDecoded(cached)
@@ -524,14 +591,30 @@ private struct ZoomableImage: View {
             failed = true
         }
     }
+
+    private func adjustedPreview() async throws -> NSImage? {
+        let location = url
+        let source = try await BackgroundWork.run {
+            Result { try DevelopSource.read(location) }
+        }.get()
+        guard let recipe = try await DevelopStore.shared.load(source.asset)?.current?.recipe,
+              recipe != DevelopRecipe() else { return nil }
+        let adjusted = try await DevelopRenderer.preview.render(source.image, recipe: recipe)
+        guard let display = OrientedImageDecoder.rotated(adjusted, quarterTurns: quarterTurns) else {
+            throw DevelopError.renderFailed
+        }
+        try Task.checkCancellation()
+        return NSImage(cgImage: display, size: NSSize(width: display.width, height: display.height))
+    }
 }
 
 /// Bridges the loaded photo into `ZoomScrollView`. We drop to AppKit because
 /// NSScrollView gives us native pinch magnification, trackpad two-finger pan (precise
 /// scroll) and momentum for free — things SwiftUI's Magnification/Drag gestures can't
 /// match — and we layer mouse-wheel zoom + a click-drag hand tool on top of it.
-private struct ZoomPanSurface: NSViewRepresentable {
+struct ZoomPanSurface: NSViewRepresentable {
     let image: NSImage
+    var preserveMagnification = false
 
     func makeNSView(context: Context) -> ZoomScrollView { ZoomScrollView(image: image) }
 
@@ -540,7 +623,7 @@ private struct ZoomPanSurface: NSViewRepresentable {
         // replaces the image in place and returns zoom to fit.
         if nsView.pannableView.image !== image {
             nsView.pannableView.image = image
-            nsView.magnification = nsView.minMagnification
+            if !preserveMagnification { nsView.magnification = nsView.minMagnification }
         }
     }
 }
@@ -548,8 +631,8 @@ private struct ZoomPanSurface: NSViewRepresentable {
 /// The scroll view: owns magnification limits, a transparent background, and
 /// mouse-wheel zoom. Trackpad/precise scrolling is deferred to `super` so native
 /// two-finger pan and pinch keep their momentum and rubber-banding.
-private final class ZoomScrollView: NSScrollView {
-    let pannableView: PannableImageView
+final class ZoomScrollView: NSScrollView {
+    fileprivate let pannableView: PannableImageView
 
     init(image: NSImage) {
         pannableView = PannableImageView()
